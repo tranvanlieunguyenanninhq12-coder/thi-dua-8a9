@@ -1,176 +1,418 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useRouter } from 'next/navigation'
-import { createClient } from '@/utils/supabase/client'
-import { ShieldCheck, LogOut, Upload, ImageIcon, Plus, Trash2 } from 'lucide-react'
+import {
+  ShieldCheck,
+  LogOut,
+  Upload,
+  ImageIcon,
+  Plus,
+  Trash2,
+  Search,
+  Sparkles,
+} from 'lucide-react'
+import { FairyLightsStrip } from '@/components/FairyLightsStrip'
+import { ImageLightbox } from '@/components/ImageLightbox'
+import { ConfirmModal } from '@/components/ConfirmModal'
+import { ErrorRetryCard, TableSkeleton } from '@/components/SkeletonBlocks'
+import { useToast } from '@/components/ToastProvider'
+import { fetchJsonWithTimeout } from '@/utils/fetch-client'
+import {
+  compressImageToWebp,
+  createCompactFallbackDataUrl,
+} from '@/utils/image-optimizer'
+import {
+  TEN_LOP_CO_DINH,
+  type DisciplinaryRecord,
+  type OverviewPayload,
+  type SessionUser,
+} from '@/utils/constants'
+
+const DRAFT_KEY = 'thidua_pkl_draft_v2'
 
 export default function PhoKyLuatDashboard() {
-  const TEN_LOP_CO_DINH = '8A9'
-
-  const [currentUser, setCurrentUser] = useState<any>(null)
-  const [records, setRecords] = useState<any[]>([])
+  const [currentUser, setCurrentUser] = useState<SessionUser | null>(null)
+  const [records, setRecords] = useState<DisciplinaryRecord[]>([])
   const [content, setContent] = useState('')
   const [teacherName, setTeacherName] = useState('')
   const [imageUrl, setImageUrl] = useState('')
-  const [loading, setLoading] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
+
+  const [loadingList, setLoadingList] = useState(true)
+  const [submitting, setSubmitting] = useState(false)
   const [uploading, setUploading] = useState(false)
+  const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [previewImage, setPreviewImage] = useState<string | null>(null)
-  const [zoom, setZoom] = useState(1)
-  const [rotation, setRotation] = useState(0)
+  const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null)
 
   const router = useRouter()
-  const supabase = createClient()
+  const { showToast } = useToast()
+
+  // Tự động lưu nháp khi đang soạn
+  useEffect(() => {
+    try {
+      if (content || teacherName) {
+        sessionStorage.setItem(DRAFT_KEY, JSON.stringify({ content, teacherName }))
+      } else {
+        sessionStorage.removeItem(DRAFT_KEY)
+      }
+    } catch {
+      // ignore
+    }
+  }, [content, teacherName])
+
+  const fetchRecords = useCallback(async () => {
+    setLoadingList(true)
+    setErrorMsg(null)
+    try {
+      const data = await fetchJsonWithTimeout<OverviewPayload>(
+        '/api/public/overview?fresh=1'
+      )
+      setRecords(data.disciplinary)
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Không thể tải danh sách sổ kỷ luật.'
+      setErrorMsg(msg)
+      showToast(msg, 'error')
+    } finally {
+      setLoadingList(false)
+    }
+  }, [showToast])
 
   useEffect(() => {
-    const userStr = localStorage.getItem('currentUser')
-    if (!userStr) { router.push('/login'); return; }
-    const user = JSON.parse(userStr)
-    if (user.role !== 'pho_ky_luat') { router.push('/login'); return; }
-    setCurrentUser(user)
-    fetchRecords()
-  }, [])
-
-  const fetchRecords = async () => {
-    const { data } = await supabase.from('disciplinary_records').select('*').order('created_at', { ascending: false })
-    if (data) setRecords(data)
-  }
-
-  const compressImage = (file: File): Promise<Blob> => {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader()
-      reader.readAsDataURL(file)
-      reader.onload = (event) => {
-        const img = new Image()
-        img.src = event.target?.result as string
-        img.onload = () => {
-          const canvas = document.createElement('canvas')
-          let width = img.width; let height = img.height; const maxDimension = 1200
-          if (width > height && width > maxDimension) { height = (height * maxDimension) / width; width = maxDimension } 
-          else if (height > maxDimension) { width = (width * maxDimension) / height; height = maxDimension }
-          canvas.width = width; canvas.height = height; const ctx = canvas.getContext('2d')
-          ctx?.drawImage(img, 0, 0, width, height)
-          canvas.toBlob((blob) => { if (blob) resolve(blob); else reject(new Error('Lỗi nén ảnh')) }, 'image/jpeg', 0.8)
+    let active = true
+    ;(async () => {
+      try {
+        const me = await fetchJsonWithTimeout<{ user: SessionUser }>('/api/auth/me')
+        if (!active) return
+        if (!me.user || me.user.role !== 'pho_ky_luat') {
+          router.replace('/login')
+          return
         }
+        setCurrentUser(me.user)
+        // Khôi phục bản nháp từ sessionStorage sau khi xác thực xong (tránh mất khi F5)
+        try {
+          const raw = sessionStorage.getItem(DRAFT_KEY)
+          if (raw) {
+            const parsed = JSON.parse(raw) as { content?: string; teacherName?: string }
+            if (parsed.content) setContent(parsed.content)
+            if (parsed.teacherName) setTeacherName(parsed.teacherName)
+          }
+        } catch {
+          // ignore
+        }
+        fetchRecords()
+      } catch {
+        if (active) router.replace('/login')
       }
-      reader.onerror = (error) => reject(error)
-    })
-  }
+    })()
+    return () => {
+      active = false
+    }
+  }, [router, fetchRecords])
 
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
+    e.target.value = ''
     if (!file) return
     setUploading(true)
     try {
-      const compressedBlob = await compressImage(file)
-      const fileName = `kl_${Date.now()}.jpg`
-      const { error } = await supabase.storage.from('thi-dua').upload(fileName, compressedBlob, { contentType: 'image/jpeg' })
-      if (error) throw error
-      const { data: publicUrlData } = supabase.storage.from('thi-dua').getPublicUrl(fileName)
-      setImageUrl(publicUrlData.publicUrl)
-      alert('Tải và nén ảnh đính kèm thành công! Vui lòng bấm Nút Lưu ở dưới.')
-    } catch (err: any) { alert('Lỗi tải ảnh: ' + err.message) } 
-    finally { setUploading(false) }
+      const compressed = await compressImageToWebp(file)
+      const fallbackDataUrl = await createCompactFallbackDataUrl(file).catch(() => '')
+
+      const formData = new FormData()
+      formData.append(
+        'file',
+        new File([compressed.blob], `kl.${compressed.extension}`, {
+          type: compressed.mimeType,
+        })
+      )
+      formData.append('kind', 'disciplinary')
+      if (fallbackDataUrl) formData.append('fallbackDataUrl', fallbackDataUrl)
+
+      const res = await fetchJsonWithTimeout<{
+        imageUrl: string
+        storageFallback?: boolean
+        sizeBytes: number
+      }>('/api/upload', {
+        method: 'POST',
+        body: formData,
+        timeoutMs: 20000,
+      })
+
+      setImageUrl(res.imageUrl)
+      const kb = Math.max(1, Math.round(res.sizeBytes / 1024))
+      showToast(
+        res.storageFallback
+          ? `Đã tạo ảnh dự phòng (${kb}KB WebP). Hãy bấm Lưu bản ghi ở dưới.`
+          : `Đã nén WebP (${kb}KB) và tải ảnh đính kèm thành công!`,
+        res.storageFallback ? 'warning' : 'success'
+      )
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'Lỗi tải ảnh đính kèm!', 'error')
+    } finally {
+      setUploading(false)
+    }
   }
 
   const handleAddRecord = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!content.trim()) return
-    setLoading(true)
-    const { data, error } = await supabase.from('disciplinary_records').insert([
-      { content: content, teacher_name: teacherName, image_url: imageUrl, creator_name: currentUser.full_name }
-    ]).select()
-    if (error) { 
-      alert('Lỗi CSDL Supabase: ' + error.message)
-      console.error(error)
-    } else { 
-      alert('Đã LƯU HOÀN TẤT bản ghi kỷ luật vào hệ thống!')
-      setContent(''); setTeacherName(''); setImageUrl(''); fetchRecords() 
+    if (!content.trim()) {
+      showToast('Vui lòng nhập nội dung ghi nhận kỷ luật!', 'warning')
+      return
     }
-    setLoading(false)
+    setSubmitting(true)
+    try {
+      await fetchJsonWithTimeout('/api/disciplinary', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          content: content.trim(),
+          teacher_name: teacherName.trim(),
+          image_url: imageUrl,
+        }),
+      })
+      setContent('')
+      setTeacherName('')
+      setImageUrl('')
+      try {
+        sessionStorage.removeItem(DRAFT_KEY)
+      } catch {
+        // ignore
+      }
+      showToast('Đã lưu bản ghi kỷ luật vào hệ thống!', 'success')
+      fetchRecords()
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'Lỗi khi lưu bản ghi!', 'error')
+    } finally {
+      setSubmitting(false)
+    }
   }
 
-  const handleDeleteRecord = async (id: string) => {
-    if (confirm('Thầy/Cô có chắc chắn muốn thu hồi/xóa bản ghi kỷ luật này không?')) {
-      await supabase.from('disciplinary_records').delete().eq('id', id)
+  const handleConfirmDelete = async () => {
+    if (!deleteTargetId) return
+    const id = deleteTargetId
+    setDeleteTargetId(null)
+    try {
+      await fetchJsonWithTimeout('/api/disciplinary', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id }),
+      })
+      showToast('Đã xóa bản ghi kỷ luật!', 'success')
       fetchRecords()
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'Không thể xóa bản ghi!', 'error')
     }
   }
-return (
-    <div className="min-h-screen bg-gradient-to-br from-pink-50 via-purple-50 to-indigo-50 flex flex-col font-sans selection:bg-pink-200">
-      <header className="bg-white/70 backdrop-blur-xl border-b border-white/50 px-6 py-4 flex justify-between items-center shadow-[0_4px_30px_rgba(0,0,0,0.03)] sticky top-0 z-40">
-        <div className="flex items-center space-x-3.5">
-          <div className="bg-gradient-to-tr from-purple-500 to-pink-400 text-white p-2.5 rounded-[1.25rem] shadow-lg shadow-pink-200">
-            <ShieldCheck className="h-6 w-6" />
+
+  const handleLogout = async () => {
+    await fetch('/api/auth/logout', { method: 'POST' }).catch(() => null)
+    router.push('/login')
+  }
+
+  const filteredRecords = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    if (!q) return records
+    return records.filter(
+      (r) =>
+        r.content.toLowerCase().includes(q) ||
+        (r.teacher_name || '').toLowerCase().includes(q)
+    )
+  }, [records, searchQuery])
+
+  return (
+    <div className="min-h-screen flex flex-col">
+      <header className="bg-white border-b-2 border-purple-100 sticky top-0 z-40 shadow-sm">
+        <FairyLightsStrip count={14} />
+        <div className="max-w-4xl mx-auto px-3 sm:px-6 py-2.5 flex flex-wrap justify-between items-center gap-2">
+          <div className="flex items-center gap-2.5 sm:gap-3">
+            <div className="bg-gradient-to-tr from-amber-400 to-orange-500 text-white p-2 rounded-2xl shadow-md shadow-amber-200 animate-wiggle-fun">
+              <ShieldCheck className="h-5 w-5 sm:h-6 sm:w-6" />
+            </div>
+            <div>
+              <h1 className="text-base sm:text-xl font-black text-gradient-flow leading-tight">
+                Khu Vực Phó Kỷ Luật
+              </h1>
+              <p className="text-[11px] text-purple-600 font-extrabold">
+                Lớp {TEN_LOP_CO_DINH} — Xin chào, {currentUser?.full_name || 'Phó Kỷ Luật'}
+              </p>
+            </div>
           </div>
-          <div>
-            <h1 className="text-xl font-extrabold bg-clip-text text-transparent bg-gradient-to-r from-purple-700 to-pink-600 tracking-tight">Khu Vực Phó Kỷ Luật</h1>
-            <p className="text-[11px] text-purple-500 font-bold uppercase tracking-wider">Lớp {TEN_LOP_CO_DINH} — Xin chào, {currentUser?.full_name}</p>
-          </div>
+
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="btn-3d btn-3d-white text-rose-500 px-3.5 py-2 rounded-2xl text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+          >
+            <LogOut className="h-4 w-4" />
+            <span>Đăng xuất</span>
+          </button>
         </div>
-        <button onClick={() => { localStorage.removeItem('currentUser'); router.push('/login'); }} className="bg-red-50 hover:bg-red-500 hover:text-white text-red-500 px-4 py-2.5 rounded-full text-xs font-bold cursor-pointer transition-all shadow-sm flex items-center border border-red-100">
-          <LogOut className="h-4 w-4 mr-1.5" />Đăng xuất
-        </button>
       </header>
 
-      <main className="flex-1 max-w-4xl w-full mx-auto p-6 md:p-8 space-y-8">
-        <div className="bg-white/70 backdrop-blur-xl p-8 rounded-[2.5rem] shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-white space-y-6">
-          <h3 className="text-xl font-extrabold text-slate-800 tracking-tight">Đăng Sổ Kỷ Luật Giáo Viên Bộ Môn</h3>
-          <form onSubmit={handleAddRecord} className="space-y-5">
-            <textarea placeholder="Nội dung vi phạm của học sinh ghi nhận từ giáo viên bộ môn..." value={content} onChange={(e) => setContent(e.target.value)} required className="w-full p-5 bg-white/80 border border-purple-100 rounded-[1.5rem] text-sm font-medium outline-none focus:ring-4 focus:ring-purple-500/20 transition-all shadow-inner resize-none" rows={3} />
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <input type="text" placeholder="Tên giáo viên bộ môn ghi nhận" value={teacherName} onChange={(e) => setTeacherName(e.target.value)} className="px-5 py-4 bg-white/80 border border-purple-100 rounded-full text-xs font-bold outline-none focus:ring-4 focus:ring-purple-500/20 transition-all shadow-inner text-slate-700" />
-              <div className="flex items-center space-x-2">
-                <label className="flex-1 flex items-center justify-center space-x-2 bg-gradient-to-r from-blue-400 to-indigo-500 hover:from-blue-500 hover:to-indigo-600 text-white px-5 py-4 rounded-full cursor-pointer font-extrabold text-xs transition-all shadow-lg shadow-blue-200 transform hover:-translate-y-1">
-                  <Upload className="h-4 w-4" /><span>{uploading ? 'Đang nén...' : imageUrl ? '✓ Đã đính kèm ảnh (Đổi)' : 'Đính kèm ảnh kỷ luật'}</span><input type="file" accept="image/*" onChange={handleImageUpload} disabled={uploading} className="hidden" />
+      <main className="flex-1 max-w-4xl w-full mx-auto p-3 sm:p-6 space-y-5">
+        <div className="card-study p-5 sm:p-7 rounded-[2rem] space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-base sm:text-lg font-black text-slate-800 flex items-center gap-2">
+              <Sparkles className="h-5 w-5 text-amber-500" />
+              <span>Đăng Sổ Kỷ Luật Giáo Viên Bộ Môn</span>
+            </h2>
+            {(content || teacherName) && (
+              <span className="text-[11px] font-extrabold text-amber-700 bg-amber-50 px-3 py-1 rounded-full border border-amber-200">
+                Đã tự lưu nháp (chống mất khi F5)
+              </span>
+            )}
+          </div>
+
+          <form onSubmit={handleAddRecord} className="space-y-4" autoComplete="off">
+            <textarea
+              name="discipline_content"
+              autoComplete="off"
+              placeholder="Nội dung vi phạm của học sinh ghi nhận từ giáo viên bộ môn..."
+              value={content}
+              onChange={(e) => setContent(e.target.value)}
+              required
+              className="w-full p-4 bg-white border-2 border-purple-100 rounded-2xl text-sm font-bold outline-none focus:border-purple-400 focus:ring-4 focus:ring-purple-500/15 transition resize-none"
+              rows={3}
+            />
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <input
+                type="text"
+                name="gvbm_teacher_name"
+                autoComplete="off"
+                placeholder="Tên giáo viên bộ môn ghi nhận..."
+                value={teacherName}
+                onChange={(e) => setTeacherName(e.target.value)}
+                className="px-4 py-3 bg-white border-2 border-purple-100 rounded-2xl text-xs sm:text-sm font-bold outline-none focus:border-purple-400 text-slate-700"
+              />
+              <div className="flex items-center gap-2">
+                <label className="btn-3d btn-3d-sky flex-1 flex items-center justify-center gap-2 text-white px-4 py-3 rounded-2xl cursor-pointer font-extrabold text-xs">
+                  <Upload className="h-4 w-4" />
+                  <span>
+                    {uploading
+                      ? 'Đang nén WebP...'
+                      : imageUrl
+                      ? '✓ Đã đính kèm ảnh (Đổi)'
+                      : 'Đính kèm ảnh WebP'}
+                  </span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={handleImageUpload}
+                    disabled={uploading}
+                    className="hidden"
+                  />
                 </label>
-                {imageUrl && (<button type="button" onClick={() => setImageUrl('')} className="bg-rose-50 text-rose-500 hover:text-white hover:bg-rose-500 p-4 rounded-full text-xs font-bold transition-all shadow-sm"><Trash2 className="h-4 w-4 mx-auto"/></button>)}
+                {imageUrl && (
+                  <button
+                    type="button"
+                    onClick={() => setImageUrl('')}
+                    className="btn-3d btn-3d-white text-rose-500 p-3 rounded-2xl cursor-pointer"
+                    title="Gỡ ảnh"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                )}
               </div>
             </div>
-            <button type="submit" disabled={loading || uploading} className="w-full bg-gradient-to-r from-purple-500 to-pink-500 hover:from-purple-600 hover:to-pink-600 text-white font-extrabold py-4 rounded-full shadow-lg shadow-pink-200 transition transform hover:-translate-y-1 cursor-pointer flex items-center justify-center text-sm disabled:opacity-50 disabled:cursor-not-allowed">
-              <Plus className="h-5 w-5 mr-2" /><span>{loading ? 'Đang xử lý...' : 'Lưu bản ghi kỷ luật'}</span>
+            <button
+              type="submit"
+              disabled={submitting || uploading}
+              className="btn-3d btn-3d-purple w-full text-white font-black py-3.5 rounded-2xl cursor-pointer flex items-center justify-center gap-2 text-sm disabled:opacity-50"
+            >
+              <Plus className="h-5 w-5" />
+              <span>{submitting ? 'Đang lưu hệ thống...' : 'Lưu bản ghi kỷ luật'}</span>
             </button>
           </form>
         </div>
-<div className="bg-white/70 backdrop-blur-xl p-8 rounded-[2.5rem] shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-white space-y-6">
-          <h3 className="text-xl font-extrabold text-slate-800 tracking-tight mb-2">Danh Sách Sổ Kỷ Luật Đã Ghi Nhận</h3>
-          <div className="space-y-4">
-            {records.map((r) => (
-              <div key={r.id} className="p-6 bg-white/80 border border-purple-50 rounded-[2rem] flex flex-col md:flex-row justify-between items-start md:items-center gap-5 hover:shadow-lg hover:-translate-y-0.5 transition-all duration-300 group">
-                <div className="space-y-2">
-                  <p className="text-sm font-bold text-slate-800 leading-relaxed">{r.content}</p>
-                  <p className="text-[11px] text-slate-500 font-medium">Giáo viên: <b className="text-indigo-600 px-2 py-0.5 bg-indigo-50 rounded-full">{r.teacher_name || 'Không rõ'}</b> | Người đăng: {r.creator_name || 'PKL'}</p>
-                </div>
-                <div className="flex items-center space-x-3 w-full md:w-auto justify-end">
-                  {r.image_url && (
-                    <button onClick={() => { setZoom(1); setRotation(0); setPreviewImage(r.image_url); }} className="text-pink-600 text-xs bg-pink-50 hover:bg-pink-500 hover:text-white px-5 py-3 rounded-full font-bold cursor-pointer transition-all flex items-center shadow-sm"><ImageIcon className="h-4 w-4 mr-2"/>Xem ảnh</button>
-                  )}
-                  <button onClick={() => handleDeleteRecord(r.id)} className="bg-rose-50 hover:bg-rose-500 hover:text-white text-rose-500 p-3 rounded-full cursor-pointer transition-all shadow-sm" title="Thu hồi/Xóa"><Trash2 className="h-4 w-4" /></button>
-                </div>
-              </div>
-            ))}
-            {records.length === 0 && (
-              <div className="text-center py-14 border-2 border-dashed border-purple-100 rounded-[2rem] bg-white/50">
-                <p className="text-sm font-bold text-slate-400">Chưa có bản ghi kỷ luật nào.</p>
-              </div>
-            )}
+
+        {errorMsg && !loadingList && (
+          <ErrorRetryCard message={errorMsg} onRetry={fetchRecords} />
+        )}
+
+        <div className="card-study p-5 sm:p-7 rounded-[2rem] space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-base sm:text-lg font-black text-slate-800">
+              Danh Sách Sổ Kỷ Luật ({records.length})
+            </h2>
+            <div className="relative w-full sm:w-56">
+              <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="search"
+                autoComplete="off"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Tìm nội dung / GVBM..."
+                className="w-full pl-8 pr-3 py-2 bg-white border-2 border-purple-100 rounded-2xl text-xs font-bold outline-none focus:border-purple-400"
+              />
+            </div>
           </div>
+
+          {loadingList ? (
+            <TableSkeleton rows={4} />
+          ) : (
+            <div className="space-y-3">
+              {filteredRecords.map((r) => (
+                <div
+                  key={r.id}
+                  className="p-4 sm:p-5 bg-white border-2 border-purple-100 rounded-3xl flex flex-col md:flex-row justify-between items-start md:items-center gap-4 hover:shadow-md transition"
+                >
+                  <div className="space-y-1.5">
+                    <p className="text-sm font-extrabold text-slate-800 leading-relaxed">
+                      {r.content}
+                    </p>
+                    <p className="text-xs text-slate-500 font-bold">
+                      GVBM:{' '}
+                      <span className="text-indigo-700 px-2.5 py-0.5 bg-indigo-50 rounded-full">
+                        {r.teacher_name || 'Không rõ'}
+                      </span>{' '}
+                      • Người đăng: {r.creator_name || 'PKL'}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 w-full md:w-auto justify-end shrink-0">
+                    {r.image_url && (
+                      <button
+                        type="button"
+                        onClick={() => setPreviewImage(r.image_url || null)}
+                        className="btn-3d btn-3d-white text-pink-600 text-xs px-4 py-2.5 rounded-2xl font-extrabold cursor-pointer flex items-center gap-1.5"
+                      >
+                        <ImageIcon className="h-4 w-4" />
+                        <span>Xem ảnh</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTargetId(r.id)}
+                      className="btn-3d btn-3d-white text-rose-500 p-2.5 rounded-2xl cursor-pointer"
+                      title="Xóa bản ghi"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+              {filteredRecords.length === 0 && (
+                <div className="text-center py-10 border-2 border-dashed border-purple-200 rounded-3xl bg-purple-50/40">
+                  <p className="text-sm font-bold text-slate-400">
+                    Chưa có bản ghi kỷ luật nào phù hợp.
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </main>
 
-      {previewImage && (
-        <div className="fixed inset-0 bg-slate-900/80 z-50 flex flex-col items-center justify-center p-4 backdrop-blur-xl transition-opacity">
-          <div className="absolute top-6 right-6 flex space-x-3 bg-white/10 p-2.5 rounded-full backdrop-blur-2xl border border-white/20 shadow-2xl">
-            <button onClick={() => setZoom(z => z + 0.2)} className="hover:bg-white/20 text-white px-5 py-2.5 rounded-full text-xs font-bold cursor-pointer transition-all">Phóng to (+)</button>
-            <button onClick={() => setZoom(z => Math.max(0.4, z - 0.2))} className="hover:bg-white/20 text-white px-5 py-2.5 rounded-full text-xs font-bold cursor-pointer transition-all">Thu nhỏ (-)</button>
-            <button onClick={() => setRotation(r => (r + 90) % 360)} className="hover:bg-white/20 text-white px-5 py-2.5 rounded-full text-xs font-bold cursor-pointer transition-all">Xoay 90°</button>
-            <button onClick={() => setPreviewImage(null)} className="bg-rose-500 hover:bg-rose-600 text-white px-7 py-2.5 rounded-full text-xs font-extrabold cursor-pointer transition-all shadow-lg ml-2">Đóng (X)</button>
-          </div>
-          <div className="overflow-auto max-w-full max-h-[85vh] flex items-center justify-center p-2 mt-16">
-            <img src={previewImage} alt="Kỷ luật" style={{ transform: `scale(${zoom}) rotate(${rotation}deg)`, transition: 'transform 0.4s cubic-bezier(0.34, 1.56, 0.64, 1)' }} className="max-h-[75vh] object-contain rounded-[2rem] shadow-2xl ring-8 ring-white/20" />
-          </div>
-        </div>
-      )}
+      <ImageLightbox src={previewImage} onClose={() => setPreviewImage(null)} />
+      <ConfirmModal
+        open={Boolean(deleteTargetId)}
+        title="Xóa bản ghi kỷ luật?"
+        description="Hành động này sẽ xóa vĩnh viễn bản ghi kỷ luật này khỏi hệ thống."
+        confirmLabel="Xóa bản ghi"
+        onConfirm={handleConfirmDelete}
+        onCancel={() => setDeleteTargetId(null)}
+      />
     </div>
   )
 }

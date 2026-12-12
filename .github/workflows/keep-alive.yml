@@ -1,0 +1,25 @@
+name: Supabase Keep-Alive Ping
+
+on:
+  schedule:
+    # Chay moi 3 ngay luc 02:00 UTC (09:00 gio Viet Nam) de chong Supabase Free Auto-Pause sau 7 ngay
+    - cron: '0 2 */3 * *'
+  workflow_dispatch:
+
+jobs:
+  ping-health:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping /api/health endpoint
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+        run: |
+          if [ -z "$APP_URL" ]; then
+            echo "⚠️ Chua cau hinh GitHub Secret APP_URL (vi du: https://ten-du-an.vercel.app)."
+            echo "Vao Repo Settings -> Secrets and variables -> Actions -> New repository secret -> APP_URL."
+            exit 0
+          fi
+          TARGET="${APP_URL%/}/api/health"
+          echo "Pinging $TARGET ..."
+          RESPONSE=$(curl -fsS --max-time 30 "$TARGET")
+          echo "Response: $RESPONSE"
