@@ -33,7 +33,7 @@ function ConfirmModalContent({
   const disabled = loading || (Boolean(requireText) && typed.trim() !== requireText)
 
   return (
-    <div className="fixed inset-0 z-[90] bg-slate-900/60 backdrop-blur-md flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-[90] bg-slate-900/70 flex items-center justify-center p-4">
       <div className="animate-pop-in bg-white rounded-[2rem] border-2 border-purple-100 shadow-2xl max-w-md w-full p-6 space-y-4">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">

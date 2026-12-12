@@ -31,11 +31,11 @@ function ImageLightboxInner({
 
   return (
     <div
-      className="fixed inset-0 bg-slate-950/85 z-[95] flex flex-col items-center justify-center p-4 backdrop-blur-xl"
+      className="fixed inset-0 bg-slate-950/90 z-[95] flex flex-col items-center justify-center p-4"
       onClick={onClose}
     >
       <div
-        className="absolute top-4 right-4 sm:top-6 sm:right-6 flex flex-wrap justify-end gap-2 bg-white/15 p-2 rounded-3xl sm:rounded-full backdrop-blur-2xl border border-white/25 shadow-2xl"
+        className="absolute top-4 right-4 sm:top-6 sm:right-6 flex flex-wrap justify-end gap-2 bg-slate-900/90 p-2 rounded-3xl sm:rounded-full border border-white/25 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <button

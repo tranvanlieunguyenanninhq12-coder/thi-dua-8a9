@@ -98,14 +98,13 @@ body {
   animation: gradient-flow 5.5s linear infinite;
 }
 
-/* Thẻ kính pastel dễ thương */
+/* Thẻ trắng pastel nổi khối sắc nét (không dùng backdrop-filter tránh lỗi mất lớp trên Chrome Windows) */
 .card-study {
-  background: rgba(255, 255, 255, 0.86);
-  backdrop-filter: blur(14px);
-  border: 2px solid rgba(255, 255, 255, 0.95);
+  background: rgba(255, 255, 255, 0.97);
+  border: 2px solid #f3e8ff;
   box-shadow:
-    0 10px 30px -10px rgba(139, 92, 246, 0.16),
-    0 2px 6px -1px rgba(236, 72, 153, 0.08);
+    0 10px 26px -10px rgba(139, 92, 246, 0.16),
+    0 3px 0 0 rgba(233, 213, 255, 0.75);
 }
 
 /* Keyframes sinh động */
@@ -138,13 +137,11 @@ body {
 @keyframes fairy-blink {
   0%, 100% {
     opacity: 0.45;
-    transform: scale(0.86);
-    box-shadow: 0 0 2px currentColor;
+    transform: scale(0.85);
   }
   50% {
     opacity: 1;
-    transform: scale(1.18);
-    box-shadow: 0 0 12px currentColor, 0 0 20px currentColor;
+    transform: scale(1.22);
   }
 }
 

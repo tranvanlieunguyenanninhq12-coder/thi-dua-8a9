@@ -38,7 +38,7 @@ export default function HomePage() {
 
       {/* Header gọn gàng */}
       <header className="max-w-5xl mx-auto w-full flex justify-between items-center px-4 sm:px-6 py-2.5 relative z-10">
-        <div className="flex items-center gap-2.5 bg-white/85 backdrop-blur-xl px-4 py-2 rounded-full shadow-sm border-2 border-purple-100">
+        <div className="flex items-center gap-2.5 bg-white/95 px-4 py-2 rounded-full shadow-sm border-2 border-purple-100">
           <div className="bg-gradient-to-tr from-purple-500 to-pink-500 text-white p-1.5 rounded-full shadow-md animate-wiggle-fun">
             <Award className="h-4 w-4 sm:h-5 sm:w-5" />
           </div>
