@@ -1,251 +1,573 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo, useCallback } from 'react'
 import { useRouter } from 'next/navigation'
-import { createClient } from '@/utils/supabase/client'
-import { Award, LogOut, Upload, CheckCircle2, ImageIcon, Trash2 } from 'lucide-react'
+import {
+  Award,
+  LogOut,
+  Upload,
+  CheckCircle2,
+  ImageIcon,
+  Trash2,
+  RotateCcw,
+  Save,
+  Sparkles,
+} from 'lucide-react'
+import { FairyLightsStrip } from '@/components/FairyLightsStrip'
+import { ImageLightbox } from '@/components/ImageLightbox'
+import { ConfirmModal } from '@/components/ConfirmModal'
+import { ErrorRetryCard, TableSkeleton } from '@/components/SkeletonBlocks'
+import { useToast } from '@/components/ToastProvider'
+import { fetchJsonWithTimeout } from '@/utils/fetch-client'
+import {
+  compressImageToWebp,
+  createCompactFallbackDataUrl,
+} from '@/utils/image-optimizer'
+import {
+  getAssignedTargetTeam,
+  TEN_LOP_CO_DINH,
+  type OverviewPayload,
+  type SessionUser,
+  type StudentRecord,
+  type WeekRecord,
+} from '@/utils/constants'
+import {
+  calculateEvaluation,
+  getEvaluationBadgeClass,
+  sanitizeScore,
+} from '@/utils/evaluation'
+
+type ScoreDraftMap = Record<string, number>
+
+function getDraftStorageKey(weekId: string, targetTeam: number) {
+  return `thidua_draft_scores_w_${weekId}_t_${targetTeam}`
+}
 
 export default function ToTruongDashboard() {
-  const TEN_LOP_CO_DINH = '8A9' 
-
-  const [currentUser, setCurrentUser] = useState<any>(null)
+  const [currentUser, setCurrentUser] = useState<SessionUser | null>(null)
   const [targetTeam, setTargetTeam] = useState<number>(0)
-  const [students, setStudents] = useState<any[]>([])
-  const [weeks, setWeeks] = useState<any[]>([])
+  const [students, setStudents] = useState<StudentRecord[]>([])
+  const [weeks, setWeeks] = useState<WeekRecord[]>([])
   const [selectedWeek, setSelectedWeek] = useState<string>('')
-  const [scores, setScores] = useState<{ [key: string]: { score: number; eval: string } }>({})
-  const [teamImage, setTeamImage] = useState<string>('')
-  const [loading, setLoading] = useState(false)
+  const [serverScores, setServerScores] = useState<ScoreDraftMap>({})
+  const [scores, setScores] = useState<ScoreDraftMap>({})
+  const [touchedIds, setTouchedIds] = useState<Record<string, boolean>>({})
+  const [hasLocalDraft, setHasLocalDraft] = useState(false)
+  const [allImages, setAllImages] = useState<OverviewPayload['teamImages']>([])
+  const [allScores, setAllScores] = useState<OverviewPayload['scores']>([])
+
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
   const [uploading, setUploading] = useState(false)
+  const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [previewImage, setPreviewImage] = useState<string | null>(null)
-  const [zoom, setZoom] = useState(1)
-  const [rotation, setRotation] = useState(0)
+  const [confirmDeleteImg, setConfirmDeleteImg] = useState(false)
 
   const router = useRouter()
-  const supabase = createClient()
+  const { showToast } = useToast()
 
-  useEffect(() => {
-    const userStr = localStorage.getItem('currentUser')
-    if (!userStr) { router.push('/login'); return; }
-    const user = JSON.parse(userStr)
-    if (!user.role.startsWith('to_truong_')) { router.push('/login'); return; }
-    setCurrentUser(user)
-
-    const tNum = user.team_number
-    let mappedTarget = 1
-    if (tNum === 1) mappedTarget = 2
-    else if (tNum === 2) mappedTarget = 1
-    else if (tNum === 3) mappedTarget = 4
-    else if (tNum === 4) mappedTarget = 3
-
-    setTargetTeam(mappedTarget)
-    fetchInitialData(mappedTarget)
-  }, [])
-
-  const fetchInitialData = async (targetT: number) => {
-    setLoading(true)
-    const { data: weeksData } = await supabase.from('weeks').select('*')
-    if (weeksData && weeksData.length > 0) {
-      setWeeks(weeksData)
-      setSelectedWeek(weeksData[0].id)
-      fetchDataForWeek(targetT, weeksData[0].id)
-    }
-    setLoading(false)
-  }
-
-  const fetchDataForWeek = async (targetT: number, weekId: string) => {
-    const { data: studentsData } = await supabase.from('students').select('*')
-      .eq('class_name', TEN_LOP_CO_DINH).eq('team_number', targetT).order('full_name', { ascending: true })
-    if (studentsData) setStudents(studentsData)
-
-    const { data: scoresData } = await supabase.from('emulation_scores').select('*').eq('week_id', weekId)
-    if (scoresData) {
-      const scoreMap: any = {}
-      scoresData.forEach((s: any) => { scoreMap[s.student_id] = { score: s.score, eval: s.evaluation } })
-      setScores(scoreMap)
-    }
-
-    const { data: imgData } = await supabase.from('team_weekly_images').select('*').eq('week_id', weekId).eq('team_number', targetT)
-    if (imgData && imgData.length > 0) {
-        setTeamImage(imgData[0].image_url)
-    } else {
-        setTeamImage('')
-    }
-  }
-
-  const handleWeekChange = (weekId: string) => {
-    setSelectedWeek(weekId)
-    fetchDataForWeek(targetTeam, weekId)
-  }
-
-  const calculateEvaluation = (score: number) => {
-    if (score < 50) return 'Y'; if (score <= 64) return 'TB'; if (score <= 79) return 'K'; return 'T';
-  }
-
-  const handleScoreChange = (studentId: string, val: string) => {
-    const num = parseFloat(val) || 0
-    const ev = calculateEvaluation(num)
-    setScores(prev => ({ ...prev, [studentId]: { score: num, eval: ev } }))
-  }
-
-  const compressImage = (file: File): Promise<Blob> => {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader()
-      reader.readAsDataURL(file)
-      reader.onload = (event) => {
-        const img = new Image()
-        img.src = event.target?.result as string
-        img.onload = () => {
-          const canvas = document.createElement('canvas')
-          let width = img.width; let height = img.height; const maxDimension = 1200
-          if (width > height && width > maxDimension) { height = (height * maxDimension) / width; width = maxDimension } 
-          else if (height > maxDimension) { width = (width * maxDimension) / height; height = maxDimension }
-          canvas.width = width; canvas.height = height; const ctx = canvas.getContext('2d')
-          ctx?.drawImage(img, 0, 0, width, height)
-          canvas.toBlob((blob) => { if (blob) resolve(blob); else reject(new Error('Lỗi nén ảnh')) }, 'image/jpeg', 0.8)
+  const applyWeekState = useCallback(
+    (
+      weekId: string,
+      teamNum: number,
+      scoresArr: OverviewPayload['scores'],
+      studentsArr: StudentRecord[]
+    ) => {
+      const fromServer: ScoreDraftMap = {}
+      const reviewed: Record<string, boolean> = {}
+      for (const st of studentsArr) {
+        fromServer[st.id] = 100
+      }
+      for (const sc of scoresArr) {
+        if (sc.week_id === weekId) {
+          fromServer[sc.student_id] = Number(sc.score)
+          reviewed[sc.student_id] = true
         }
       }
-      reader.onerror = (error) => reject(error)
+      setServerScores(fromServer)
+      setTouchedIds(reviewed)
+
+      // Khôi phục bản nháp localStorage nếu trước đó bị F5 chưa kịp lưu
+      try {
+        const draftRaw = localStorage.getItem(getDraftStorageKey(weekId, teamNum))
+        if (draftRaw) {
+          const parsedDraft = JSON.parse(draftRaw) as ScoreDraftMap
+          setScores({ ...fromServer, ...parsedDraft })
+          setHasLocalDraft(true)
+          return
+        }
+      } catch {
+        // ignore
+      }
+
+      setScores(fromServer)
+      setHasLocalDraft(false)
+    },
+    []
+  )
+
+  const fetchTeamData = useCallback(
+    async (teamNum: number, preferredWeekId?: string) => {
+      setLoading(true)
+      setErrorMsg(null)
+      try {
+        const data = await fetchJsonWithTimeout<OverviewPayload>(
+          `/api/public/overview?team=${teamNum}&sort=name&fresh=1`
+        )
+        setStudents(data.students)
+        setWeeks(data.weeks)
+        setAllScores(data.scores)
+        setAllImages(data.teamImages)
+
+        const wId =
+          preferredWeekId && data.weeks.some((w) => w.id === preferredWeekId)
+            ? preferredWeekId
+            : data.weeks[0]?.id ?? ''
+        setSelectedWeek(wId)
+        if (wId) {
+          applyWeekState(wId, teamNum, data.scores, data.students)
+        }
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Không thể tải danh sách chấm điểm.'
+        setErrorMsg(msg)
+        showToast(msg, 'error')
+      } finally {
+        setLoading(false)
+      }
+    },
+    [applyWeekState, showToast]
+  )
+
+  useEffect(() => {
+    let active = true
+    ;(async () => {
+      try {
+        const me = await fetchJsonWithTimeout<{ user: SessionUser }>('/api/auth/me')
+        if (!active) return
+        if (!me.user || !me.user.role.startsWith('to_truong_')) {
+          router.replace('/login')
+          return
+        }
+        setCurrentUser(me.user)
+        const mapped = getAssignedTargetTeam(me.user.team_number)
+        setTargetTeam(mapped)
+        fetchTeamData(mapped)
+      } catch {
+        if (active) router.replace('/login')
+      }
+    })()
+    return () => {
+      active = false
+    }
+  }, [router, fetchTeamData])
+
+  const teamImage = useMemo(() => {
+    const found = allImages.find(
+      (img) => img.week_id === selectedWeek && img.team_number === targetTeam
+    )
+    return found?.image_url || ''
+  }, [allImages, selectedWeek, targetTeam])
+
+  const handleWeekChange = (newWeekId: string) => {
+    setSelectedWeek(newWeekId)
+    if (newWeekId && targetTeam) {
+      applyWeekState(newWeekId, targetTeam, allScores, students)
+    }
+  }
+
+  const updateStudentScore = (studentId: string, nextScore: number) => {
+    const clean = sanitizeScore(nextScore)
+    setScores((prev) => {
+      const updated = { ...prev, [studentId]: clean }
+      if (selectedWeek && targetTeam) {
+        try {
+          localStorage.setItem(
+            getDraftStorageKey(selectedWeek, targetTeam),
+            JSON.stringify(updated)
+          )
+          setHasLocalDraft(true)
+        } catch {
+          // ignore
+        }
+      }
+      return updated
     })
+    setTouchedIds((prev) => ({ ...prev, [studentId]: true }))
+  }
+
+  const handleRestoreServerScores = () => {
+    if (!selectedWeek || !targetTeam) return
+    try {
+      localStorage.removeItem(getDraftStorageKey(selectedWeek, targetTeam))
+    } catch {
+      // ignore
+    }
+    setScores(serverScores)
+    setHasLocalDraft(false)
+    showToast('Đã khôi phục điểm đã lưu trên hệ thống.', 'info')
+  }
+
+  const handleSaveAll = async () => {
+    if (!selectedWeek || students.length === 0) return
+    setSaving(true)
+    try {
+      const items = students.map((st) => ({
+        student_id: st.id,
+        score: sanitizeScore(scores[st.id] ?? 100),
+      }))
+      await fetchJsonWithTimeout('/api/scores', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ weekId: selectedWeek, items }),
+      })
+
+      try {
+        localStorage.removeItem(getDraftStorageKey(selectedWeek, targetTeam))
+      } catch {
+        // ignore
+      }
+      setHasLocalDraft(false)
+      showToast(`Đã lưu điểm Tổ ${targetTeam} thành công (${items.length} HS)!`, 'success')
+      await fetchTeamData(targetTeam, selectedWeek)
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'Lỗi khi lưu điểm!', 'error')
+    } finally {
+      setSaving(false)
+    }
   }
 
   const handleTeamImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
+    e.target.value = ''
     if (!file || !selectedWeek) return
     setUploading(true)
     try {
-      const compressedBlob = await compressImage(file)
-      const fileName = `to_${targetTeam}_w_${selectedWeek}_${Date.now()}.jpg`
-      const { error: uploadError } = await supabase.storage.from('thi-dua').upload(fileName, compressedBlob, { contentType: 'image/jpeg' })
-      if (uploadError) throw uploadError
-      const { data: publicUrlData } = supabase.storage.from('thi-dua').getPublicUrl(fileName)
-      const publicUrl = publicUrlData.publicUrl
-      
-      const { data: existing } = await supabase.from('team_weekly_images').select('id').eq('week_id', selectedWeek).eq('team_number', targetTeam).maybeSingle()
-      
-      if (existing) {
-        const { error: updateError } = await supabase.from('team_weekly_images').update({ image_url: publicUrl }).eq('id', existing.id)
-        if (updateError) throw updateError
+      const compressed = await compressImageToWebp(file)
+      const fallbackDataUrl = await createCompactFallbackDataUrl(file).catch(() => '')
+
+      const formData = new FormData()
+      formData.append(
+        'file',
+        new File([compressed.blob], `team_${targetTeam}.${compressed.extension}`, {
+          type: compressed.mimeType,
+        })
+      )
+      formData.append('kind', 'team')
+      formData.append('weekId', selectedWeek)
+      if (fallbackDataUrl) formData.append('fallbackDataUrl', fallbackDataUrl)
+
+      const res = await fetchJsonWithTimeout<{
+        ok: boolean
+        imageUrl: string
+        storageFallback?: boolean
+        sizeBytes: number
+      }>('/api/upload', {
+        method: 'POST',
+        body: formData,
+        timeoutMs: 20000,
+      })
+
+      const kb = Math.max(1, Math.round(res.sizeBytes / 1024))
+      if (res.storageFallback) {
+        showToast(
+          `Đã lưu ảnh minh chứng dự phòng (${kb}KB WebP). Admin nên tạo bucket 'thi-dua' trong Supabase.`,
+          'warning'
+        )
       } else {
-        const { error: insertError } = await supabase.from('team_weekly_images').insert([{ week_id: selectedWeek, team_number: targetTeam, image_url: publicUrl }])
-        if (insertError) throw insertError
+        showToast(
+          `Đã nén WebP (${kb}KB) và tải ảnh Tổ ${targetTeam} thành công!`,
+          'success'
+        )
       }
-      
-      setTeamImage(publicUrl)
-      alert(`Đã tải và nén ảnh minh chứng cho Tổ ${targetTeam} thành công!`)
-    } catch (err: any) { alert('Lỗi tải ảnh tổ lên: ' + err.message) } 
-    finally { setUploading(false) }
-  }
-
-  const handleDeleteTeamImage = async () => {
-    if (!confirm(`Thầy/Cô có chắc chắn muốn thu hồi/xóa ảnh minh chứng của Tổ ${targetTeam} không?`)) return
-    await supabase.from('team_weekly_images').delete().eq('week_id', selectedWeek).eq('team_number', targetTeam)
-    setTeamImage('')
-    alert('Đã thu hồi ảnh thành công!')
-  }
-
-  const handleSaveAll = async () => {
-    if (!selectedWeek) return
-    setLoading(true)
-    for (const student of students) {
-      const studentScore = scores[student.id] || { score: 100, eval: 'T' }
-      const { data: existing } = await supabase.from('emulation_scores').select('id').eq('student_id', student.id).eq('week_id', selectedWeek).maybeSingle()
-      if (existing) { 
-        await supabase.from('emulation_scores').update({ score: studentScore.score, evaluation: studentScore.eval, updated_by: currentUser.username }).eq('id', existing.id) 
-      } else { 
-        await supabase.from('emulation_scores').insert([{ student_id: student.id, week_id: selectedWeek, score: studentScore.score, evaluation: studentScore.eval, updated_by: currentUser.username }]) 
-      }
+      await fetchTeamData(targetTeam, selectedWeek)
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'Lỗi tải ảnh tổ lên!', 'error')
+    } finally {
+      setUploading(false)
     }
-    setLoading(false)
-    alert('Đã lưu điểm và thông tin tổ thành công!')
   }
-return (
-    <div className="min-h-screen bg-gradient-to-br from-pink-50 via-purple-50 to-indigo-50 flex flex-col font-sans selection:bg-pink-200">
-      <header className="bg-white/70 backdrop-blur-xl border-b border-white/50 px-6 py-4 flex justify-between items-center shadow-[0_4px_30px_rgba(0,0,0,0.03)] sticky top-0 z-40">
-        <div className="flex items-center space-x-3.5">
-          <div className="bg-gradient-to-tr from-purple-500 to-pink-400 text-white p-2.5 rounded-[1.25rem] shadow-lg shadow-pink-200">
-            <Award className="h-6 w-6" />
-          </div>
-          <div>
-            <h1 className="text-xl font-extrabold bg-clip-text text-transparent bg-gradient-to-r from-purple-700 to-pink-600 tracking-tight">Khu vực Chấm điểm - {TEN_LOP_CO_DINH}</h1>
-            <p className="text-[11px] text-purple-500 font-bold tracking-wider">{currentUser?.full_name} — Đang chấm cho <span className="text-rose-500 uppercase font-black">Tổ {targetTeam}</span></p>
-          </div>
-        </div>
-        <button onClick={() => { localStorage.removeItem('currentUser'); router.push('/login'); }} className="bg-red-50 hover:bg-red-500 hover:text-white text-red-500 px-4 py-2.5 rounded-full text-xs font-bold cursor-pointer transition-all shadow-sm flex items-center border border-red-100"><LogOut className="h-4 w-4 mr-1.5" />Đăng xuất</button>
-      </header>
 
-      <main className="flex-1 max-w-6xl w-full mx-auto p-6 md:p-8 space-y-8">
-        <div className="bg-white/70 backdrop-blur-xl p-6 md:p-8 rounded-[2.5rem] shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-white flex flex-col md:flex-row justify-between items-center gap-4">
-          <div className="flex items-center space-x-4 w-full md:w-auto">
-            <span className="text-sm font-extrabold text-slate-700">Chọn Tuần:</span>
-            <select value={selectedWeek} onChange={(e) => handleWeekChange(e.target.value)} className="px-5 py-3.5 bg-white border border-purple-100 rounded-full font-bold text-purple-800 text-xs cursor-pointer outline-none focus:ring-4 focus:ring-purple-500/20 transition-all shadow-sm">
-              {weeks.map((w) => <option key={w.id} value={w.id}>{w.week_name} ({w.period})</option>)}
-            </select>
+  const handleConfirmDeleteImage = async () => {
+    if (!selectedWeek) return
+    setConfirmDeleteImg(false)
+    try {
+      await fetchJsonWithTimeout('/api/upload', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ weekId: selectedWeek }),
+      })
+      showToast('Đã thu hồi ảnh minh chứng thành công!', 'success')
+      await fetchTeamData(targetTeam, selectedWeek)
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'Không thể xóa ảnh.', 'error')
+    }
+  }
+
+  const handleLogout = async () => {
+    await fetch('/api/auth/logout', { method: 'POST' }).catch(() => null)
+    router.push('/login')
+  }
+
+  // Thanh tiến độ hoàn thành công việc tuần của Tổ trưởng
+  const reviewedCount = students.filter((st) => touchedIds[st.id]).length
+  const totalSteps = students.length + 1 // +1 cho ảnh minh chứng
+  const doneSteps = reviewedCount + (teamImage ? 1 : 0)
+  const progressPct = totalSteps > 0 ? Math.round((doneSteps / totalSteps) * 100) : 0
+
+  return (
+    <div className="min-h-screen flex flex-col">
+      <header className="bg-white/85 backdrop-blur-xl border-b-2 border-purple-100 sticky top-0 z-40 shadow-sm">
+        <FairyLightsStrip count={14} />
+        <div className="max-w-6xl mx-auto px-3 sm:px-6 py-2.5 flex flex-wrap justify-between items-center gap-2">
+          <div className="flex items-center gap-2.5 sm:gap-3">
+            <div className="bg-gradient-to-tr from-emerald-400 to-teal-500 text-white p-2 rounded-2xl shadow-md shadow-emerald-200 animate-wiggle-fun">
+              <Award className="h-5 w-5 sm:h-6 sm:w-6" />
+            </div>
+            <div>
+              <h1 className="text-base sm:text-xl font-black text-gradient-flow leading-tight">
+                Chấm Điểm Thi Đua — Lớp {TEN_LOP_CO_DINH}
+              </h1>
+              <p className="text-[11px] text-purple-600 font-extrabold">
+                {currentUser?.full_name || 'Tổ trưởng'} — Chấm chéo cho{' '}
+                <span className="text-rose-600 bg-rose-50 px-2 py-0.5 rounded-full">
+                  Tổ {targetTeam || '...'}
+                </span>
+              </p>
+            </div>
           </div>
-          <button onClick={handleSaveAll} disabled={loading} className="w-full md:w-auto bg-gradient-to-r from-purple-500 to-pink-500 hover:from-purple-600 hover:to-pink-600 text-white font-extrabold px-10 py-4 rounded-full shadow-lg shadow-pink-200 transition transform hover:-translate-y-1 cursor-pointer flex items-center justify-center text-sm disabled:opacity-50 disabled:cursor-not-allowed">
-            <CheckCircle2 className="h-5 w-5 mr-2" /><span>{loading ? 'Đang lưu hệ thống...' : 'Lưu tất cả điểm'}</span>
+
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="btn-3d btn-3d-white text-rose-500 px-3.5 py-2 rounded-2xl text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+          >
+            <LogOut className="h-4 w-4" />
+            <span>Đăng xuất</span>
           </button>
         </div>
+      </header>
 
-        <div className="bg-white/70 backdrop-blur-xl p-6 md:p-8 rounded-[2.5rem] shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-white flex flex-col md:flex-row items-center justify-between gap-5">
-          <div>
-            <h3 className="text-lg font-extrabold text-slate-800 tracking-tight">Ảnh minh chứng vi phạm của Tổ {targetTeam}</h3>
-            <p className="text-xs text-slate-500 mt-1.5 font-medium">Tải lên ảnh sổ hoặc phiếu tổng hợp lỗi (Ảnh được hệ thống tự động nén siêu tốc).</p>
+      <main className="flex-1 max-w-6xl w-full mx-auto p-3 sm:p-6 space-y-5">
+        {errorMsg && !loading && (
+          <ErrorRetryCard message={errorMsg} onRetry={() => fetchTeamData(targetTeam, selectedWeek)} />
+        )}
+
+        {/* Thanh tiến độ + chọn tuần + nút lưu 3D */}
+        <div className="card-study p-4 sm:p-6 rounded-[2rem] space-y-4">
+          <div className="flex flex-col md:flex-row justify-between items-stretch md:items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="text-xs sm:text-sm font-black text-slate-700">Chọn Tuần:</span>
+              <select
+                value={selectedWeek}
+                onChange={(e) => handleWeekChange(e.target.value)}
+                className="px-4 py-2.5 bg-white border-2 border-purple-100 rounded-2xl font-extrabold text-purple-800 text-xs cursor-pointer outline-none focus:border-purple-400 flex-1 sm:flex-none"
+              >
+                {weeks.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.week_name} ({w.period})
+                  </option>
+                ))}
+              </select>
+
+              {hasLocalDraft && (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-amber-100 text-amber-800 text-[11px] font-black border border-amber-200">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Đã lưu nháp cục bộ (chưa gửi lên hệ thống)
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {hasLocalDraft && (
+                <button
+                  type="button"
+                  onClick={handleRestoreServerScores}
+                  className="btn-3d btn-3d-white text-slate-600 px-3.5 py-3 rounded-2xl text-xs font-extrabold cursor-pointer flex items-center gap-1.5"
+                >
+                  <RotateCcw className="h-4 w-4" />
+                  <span>Hoàn tác</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleSaveAll}
+                disabled={saving || loading || !selectedWeek}
+                className="btn-3d btn-3d-purple flex-1 md:flex-none text-white font-black px-7 py-3 rounded-2xl cursor-pointer flex items-center justify-center gap-2 text-xs sm:text-sm disabled:opacity-50"
+              >
+                {saving ? <Save className="h-4 w-4 animate-bounce" /> : <CheckCircle2 className="h-5 w-5" />}
+                <span>{saving ? 'Đang lưu 1 chạm...' : 'Lưu tất cả điểm Tổ ' + targetTeam}</span>
+              </button>
+            </div>
           </div>
-          <div className="flex items-center space-x-3 w-full md:w-auto justify-end">
-            {teamImage ? (
-              <div className="flex items-center space-x-2">
-                <button onClick={() => { setZoom(1); setRotation(0); setPreviewImage(teamImage); }} className="text-indigo-600 font-bold text-xs bg-indigo-50 hover:bg-indigo-500 hover:text-white px-5 py-3.5 rounded-full flex items-center transition-all cursor-pointer shadow-sm border border-indigo-100"><ImageIcon className="h-4 w-4 mr-1.5" />Xem trực tiếp</button>
-                <button onClick={handleDeleteTeamImage} className="bg-rose-50 hover:bg-rose-500 hover:text-white text-rose-500 font-bold p-3.5 rounded-full flex items-center transition-all cursor-pointer shadow-sm border border-rose-100" title="Thu hồi ảnh"><Trash2 className="h-4 w-4" /></button>
-                <label className="cursor-pointer bg-gradient-to-r from-blue-400 to-indigo-500 hover:from-blue-500 hover:to-indigo-600 text-white px-6 py-3.5 rounded-full font-extrabold text-xs flex items-center transition-all shadow-lg shadow-blue-200 transform hover:-translate-y-1"><Upload className="h-4 w-4 mr-2" /><span>{uploading ? 'Đang nén...' : 'Tải lại ảnh'}</span><input type="file" accept="image/*" onChange={handleTeamImageUpload} disabled={uploading} className="hidden" /></label>
-              </div>
-            ) : (
-              <label className="cursor-pointer bg-gradient-to-r from-purple-500 to-pink-500 hover:from-purple-600 hover:to-pink-600 text-white px-8 py-4 rounded-full font-extrabold text-xs flex items-center transition-all shadow-lg shadow-pink-200 transform hover:-translate-y-1"><Upload className="h-5 w-5 mr-2" /><span>{uploading ? 'Đang xử lý ảnh...' : 'Tải ảnh tổ lên'}</span><input type="file" accept="image/*" onChange={handleTeamImageUpload} disabled={uploading} className="hidden" /></label>
-            )}
+
+          {/* Progress Bar chấm điểm */}
+          <div className="space-y-1.5">
+            <div className="flex justify-between text-[11px] font-extrabold text-slate-600">
+              <span>
+                Tiến độ tuần: {reviewedCount}/{students.length} học sinh •{' '}
+                {teamImage ? '✓ Đã có ảnh minh chứng' : 'Chưa tải ảnh minh chứng'}
+              </span>
+              <span className="text-purple-700">{progressPct}%</span>
+            </div>
+            <div className="w-full h-3.5 bg-purple-100/80 rounded-full overflow-hidden p-0.5">
+              <div
+                style={{ width: `${progressPct}%` }}
+                className="h-full bg-gradient-to-r from-emerald-400 via-teal-400 to-sky-500 rounded-full transition-all duration-500"
+              />
+            </div>
           </div>
         </div>
-<div className="overflow-hidden rounded-[2.5rem] border border-white bg-white/70 backdrop-blur-xl shadow-[0_8px_30px_rgb(0,0,0,0.04)]">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="bg-gradient-to-r from-purple-100/80 to-pink-100/80 text-purple-900 text-xs font-extrabold tracking-wide">
-                <th className="p-5 pl-8">STT</th><th className="p-5">Họ và Tên Học Sinh</th><th className="p-5">Tổ</th><th className="p-5">Tổng Điểm</th><th className="p-5 pr-8">Xếp Loại</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-purple-50 text-xs font-medium text-slate-700">
-              {students.map((st, index) => {
-                const sData = scores[st.id] || { score: 100, eval: 'T' }
-                return (
-                  <tr key={st.id} className="hover:bg-white/90 transition-colors">
-                    <td className="p-5 pl-8 font-bold text-slate-400">{index + 1}</td>
-                    <td className="p-5 font-extrabold text-slate-800">{st.full_name}</td>
-                    <td className="p-5 font-bold text-pink-500">Tổ {st.team_number}</td>
-                    <td className="p-5">
-                      <input type="number" value={sData.score} onChange={(e) => handleScoreChange(st.id, e.target.value)} className="w-28 px-5 py-2.5 bg-white border border-purple-100 rounded-full font-extrabold text-center text-indigo-700 outline-none focus:ring-4 focus:ring-purple-500/20 transition-all shadow-inner" />
-                    </td>
-                    <td className="p-5 pr-8 font-extrabold">
-                      <span className={`px-4 py-2 rounded-full text-xs shadow-sm ${sData.eval === 'T' ? 'bg-emerald-100 text-emerald-700' : sData.eval === 'K' ? 'bg-sky-100 text-sky-700' : sData.eval === 'TB' ? 'bg-amber-100 text-amber-700' : 'bg-rose-100 text-rose-700'}`}>{sData.eval}</span>
+
+        {/* Khối tải ảnh WebP minh chứng */}
+        <div className="card-study p-4 sm:p-6 rounded-[2rem] flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+          <div>
+            <h2 className="text-base sm:text-lg font-black text-slate-800">
+              Ảnh minh chứng vi phạm của Tổ {targetTeam}
+            </h2>
+            <p className="text-xs text-slate-500 mt-1 font-bold">
+              Ảnh tự động nén sang định dạng WebP siêu nhẹ trước khi tải lên Supabase Storage.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 w-full md:w-auto justify-end">
+            {teamImage && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setPreviewImage(teamImage)}
+                  className="btn-3d btn-3d-white text-indigo-600 font-extrabold text-xs px-4 py-2.5 rounded-2xl flex items-center gap-1.5 cursor-pointer"
+                >
+                  <ImageIcon className="h-4 w-4" />
+                  <span>Xem ảnh</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteImg(true)}
+                  className="btn-3d btn-3d-white text-rose-500 font-extrabold p-2.5 rounded-2xl cursor-pointer"
+                  title="Thu hồi ảnh"
+                >
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              </>
+            )}
+            <label className="btn-3d btn-3d-sky cursor-pointer text-white px-5 py-2.5 rounded-2xl font-extrabold text-xs flex items-center gap-2">
+              <Upload className="h-4 w-4" />
+              <span>
+                {uploading
+                  ? 'Đang nén WebP & tải lên...'
+                  : teamImage
+                  ? 'Đổi ảnh mới'
+                  : 'Tải ảnh tổ lên'}
+              </span>
+              <input
+                type="file"
+                accept="image/*"
+                onChange={handleTeamImageUpload}
+                disabled={uploading || !selectedWeek}
+                className="hidden"
+              />
+            </label>
+          </div>
+        </div>
+
+        {/* Bảng nhập điểm có nút +/- nhanh & chống autofill */}
+        {loading ? (
+          <TableSkeleton rows={8} />
+        ) : (
+          <div className="overflow-x-auto rounded-[2rem] border-2 border-purple-200 bg-white/95 shadow-sm">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="bg-gradient-to-r from-purple-100 to-pink-100 text-purple-900 text-xs font-black">
+                  <th className="p-3.5 sm:p-4 text-center w-12">STT</th>
+                  <th className="p-3.5 sm:p-4">Họ và Tên Học Sinh</th>
+                  <th className="p-3.5 sm:p-4 text-center">Điều chỉnh nhanh & Điểm</th>
+                  <th className="p-3.5 sm:p-4 text-center w-24">Xếp Loại</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-purple-100 text-xs font-bold text-slate-700">
+                {students.map((st, index) => {
+                  const val = scores[st.id] ?? 100
+                  const ev = calculateEvaluation(val)
+                  return (
+                    <tr key={st.id} className="hover:bg-purple-50/40 transition-colors">
+                      <td className="p-3 sm:p-4 text-center text-slate-400">{index + 1}</td>
+                      <td className="p-3 sm:p-4">
+                        <div className="font-extrabold text-slate-800 text-xs sm:text-sm">
+                          {st.full_name}
+                        </div>
+                        <div className="text-[11px] text-pink-500 font-bold">
+                          Tổ {st.team_number}
+                        </div>
+                      </td>
+                      <td className="p-3 sm:p-4">
+                        <div className="flex items-center justify-center gap-1.5 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={() => updateStudentScore(st.id, val - 5)}
+                            className="px-2 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 font-black text-[11px] cursor-pointer"
+                          >
+                            -5
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => updateStudentScore(st.id, val - 1)}
+                            className="px-2 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-700 font-black text-[11px] cursor-pointer"
+                          >
+                            -1
+                          </button>
+                          <input
+                            type="number"
+                            inputMode="decimal"
+                            autoComplete="off"
+                            name={`score_${st.id}`}
+                            value={val}
+                            onChange={(e) =>
+                              updateStudentScore(st.id, parseFloat(e.target.value) || 0)
+                            }
+                            className="w-20 px-2 py-2 bg-white border-2 border-purple-200 rounded-2xl font-black text-center text-indigo-700 text-sm outline-none focus:border-purple-500"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => updateStudentScore(st.id, 100)}
+                            className="px-2 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-black text-[11px] cursor-pointer"
+                          >
+                            100
+                          </button>
+                        </div>
+                      </td>
+                      <td className="p-3 sm:p-4 text-center">
+                        <span
+                          className={`inline-block px-3.5 py-1.5 rounded-full text-xs font-black ${getEvaluationBadgeClass(
+                            ev
+                          )}`}
+                        >
+                          {ev}
+                        </span>
+                      </td>
+                    </tr>
+                  )
+                })}
+                {students.length === 0 && (
+                  <tr>
+                    <td colSpan={4} className="py-10 text-center text-slate-400 font-bold">
+                      Chưa có danh sách học sinh của Tổ {targetTeam}.
                     </td>
                   </tr>
-                )
-              })}
-            </tbody>
-          </table>
-        </div>
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
       </main>
 
-      {previewImage && (
-        <div className="fixed inset-0 bg-slate-900/80 z-50 flex flex-col items-center justify-center p-4 backdrop-blur-xl transition-opacity">
-          <div className="absolute top-6 right-6 flex space-x-3 bg-white/10 p-2.5 rounded-full backdrop-blur-2xl border border-white/20 shadow-2xl">
-            <button onClick={() => setZoom(z => z + 0.2)} className="hover:bg-white/20 text-white px-5 py-2.5 rounded-full text-xs font-bold cursor-pointer transition-all">Phóng to (+)</button>
-            <button onClick={() => setZoom(z => Math.max(0.4, z - 0.2))} className="hover:bg-white/20 text-white px-5 py-2.5 rounded-full text-xs font-bold cursor-pointer transition-all">Thu nhỏ (-)</button>
-            <button onClick={() => setRotation(r => (r + 90) % 360)} className="hover:bg-white/20 text-white px-5 py-2.5 rounded-full text-xs font-bold cursor-pointer transition-all">Xoay 90°</button>
-            <button onClick={() => setPreviewImage(null)} className="bg-rose-500 hover:bg-rose-600 text-white px-7 py-2.5 rounded-full text-xs font-extrabold cursor-pointer transition-all shadow-lg ml-2">Đóng (X)</button>
-          </div>
-          <div className="overflow-auto max-w-full max-h-[85vh] flex items-center justify-center p-2 mt-16">
-            <img src={previewImage} alt="Minh chứng" style={{ transform: `scale(${zoom}) rotate(${rotation}deg)`, transition: 'transform 0.4s cubic-bezier(0.34, 1.56, 0.64, 1)' }} className="max-h-[75vh] object-contain rounded-[2rem] shadow-2xl ring-8 ring-white/20" />
-          </div>
-        </div>
-      )}
+      <ImageLightbox src={previewImage} onClose={() => setPreviewImage(null)} />
+      <ConfirmModal
+        open={confirmDeleteImg}
+        title="Thu hồi ảnh minh chứng?"
+        description={`Bạn có chắc muốn thu hồi và xóa ảnh minh chứng tuần này của Tổ ${targetTeam}?`}
+        confirmLabel="Xóa ảnh"
+        onConfirm={handleConfirmDeleteImage}
+        onCancel={() => setConfirmDeleteImg(false)}
+      />
     </div>
   )
 }

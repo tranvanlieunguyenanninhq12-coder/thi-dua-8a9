@@ -1,569 +1,1104 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo, useCallback } from 'react'
 import { useRouter } from 'next/navigation'
-import { createClient } from '@/utils/supabase/client'
-import { ShieldAlert, Users, Calendar, Award, BarChart3, Settings, LogOut, Trash2, FileSpreadsheet, ExternalLink, ImageIcon, BookOpen, Home, RefreshCw, Plus, CheckCircle2, Upload, AlertOctagon } from 'lucide-react'
-import * as XLSX from 'xlsx'
+import {
+  ShieldAlert,
+  Users,
+  Calendar,
+  Award,
+  BarChart3,
+  Settings,
+  LogOut,
+  Trash2,
+  FileSpreadsheet,
+  ExternalLink,
+  ImageIcon,
+  BookOpen,
+  Home,
+  RefreshCw,
+  Plus,
+  CheckCircle2,
+  Upload,
+  AlertOctagon,
+  Search,
+  Sparkles,
+  Activity,
+} from 'lucide-react'
+import { FairyLightsStrip } from '@/components/FairyLightsStrip'
+import { QuickStatsBar } from '@/components/QuickStatsBar'
+import { ImageLightbox } from '@/components/ImageLightbox'
+import { ConfirmModal } from '@/components/ConfirmModal'
+import {
+  ErrorRetryCard,
+  GallerySkeleton,
+  StatsSkeleton,
+  TableSkeleton,
+} from '@/components/SkeletonBlocks'
+import { useToast } from '@/components/ToastProvider'
+import { fetchJsonWithTimeout } from '@/utils/fetch-client'
+import {
+  getRoleLabel,
+  PERIOD_OPTIONS,
+  SAO_DO_URL,
+  TEN_GVCN,
+  TEN_LOP_CO_DINH,
+  WEEK_PERIOD_OPTIONS,
+  type OverviewPayload,
+  type SessionUser,
+} from '@/utils/constants'
+import {
+  calculateEvaluation,
+  computeWeekAnalytics,
+  filterWeeksByPeriod,
+  getEvaluationBadgeClass,
+  sanitizeScore,
+} from '@/utils/evaluation'
+
+type AdminTab =
+  | 'home'
+  | 'results'
+  | 'periods'
+  | 'teachers'
+  | 'students'
+  | 'weeks'
+  | 'accounts'
+  | 'settings'
+
+interface ConfirmState {
+  open: boolean
+  title: string
+  description: string
+  confirmLabel?: string
+  requireText?: string
+  action: ((typed?: string) => Promise<void>) | null
+}
 
 export default function AdminDashboard() {
-  const TEN_LOP_CO_DINH = '8A9'
-
-  const [currentTab, setCurrentTab] = useState('home')
-  const [currentUser, setCurrentUser] = useState<any>(null)
+  const [currentTab, setCurrentTab] = useState<AdminTab>('home')
+  const [currentUser, setCurrentUser] = useState<SessionUser | null>(null)
   const [loading, setLoading] = useState(true)
-  
-  const [usersList, setUsersList] = useState<any[]>([])
+  const [refreshing, setRefreshing] = useState(false)
+  const [errorMsg, setErrorMsg] = useState<string | null>(null)
+
+  const [usersList, setUsersList] = useState<SessionUser[]>([])
+  const [overview, setOverview] = useState<OverviewPayload>({
+    students: [],
+    weeks: [],
+    scores: [],
+    teamImages: [],
+    disciplinary: [],
+    fetchedAt: '',
+  })
+
+  // Form states (đều chống autofill)
   const [newUsername, setNewUsername] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [newFullName, setNewFullName] = useState('')
   const [newRole, setNewRole] = useState('hoc_sinh')
 
-  const [selectedClass, setSelectedClass] = useState(TEN_LOP_CO_DINH)
-  const [studentsList, setStudentsList] = useState<any[]>([])
   const [newStudentName, setNewStudentName] = useState('')
   const [newStudentTeam, setNewStudentTeam] = useState(1)
 
-  const [weeksList, setWeeksList] = useState<any[]>([])
   const [selectedWeek, setSelectedWeek] = useState('')
-  const [scoresList, setScoresList] = useState<any[]>([])
-  const [teamImages, setTeamImages] = useState<any[]>([])
   const [newWeekName, setNewWeekName] = useState('')
   const [newWeekSemester, setNewWeekSemester] = useState('HK1')
-  const [newWeekPeriod, setNewWeekPeriod] = useState('GIỮA HỌC KỲ 1')
+  const [newWeekPeriod, setNewWeekPeriod] = useState<string>('GIỮA HỌC KỲ 1')
 
-  const [selectedPeriod, setSelectedPeriod] = useState('GIỮA HỌC KỲ 1')
-  const [disciplinaryList, setDisciplinaryList] = useState<any[]>([])
+  const [selectedPeriod, setSelectedPeriod] = useState<string>('GIỮA HỌC KỲ 1')
   const [resetPasswordInput, setResetPasswordInput] = useState('')
-  
+  const [healthStatus, setHealthStatus] = useState<string | null>(null)
+
+  // Chỉnh điểm hàng loạt không gây lag/gọi DB liên tục
+  const [pendingScores, setPendingScores] = useState<Record<string, number>>({})
+  const [savingScores, setSavingScores] = useState(false)
+
+  // Lọc & tìm kiếm phía trình duyệt
+  const [searchQuery, setSearchQuery] = useState('')
+  const [teamFilter, setTeamFilter] = useState<number>(0)
+
+  // Modal & Lightbox
   const [previewImage, setPreviewImage] = useState<string | null>(null)
-  const [zoom, setZoom] = useState(1)
-  const [rotation, setRotation] = useState(0)
+  const [confirmState, setConfirmState] = useState<ConfirmState>({
+    open: false,
+    title: '',
+    description: '',
+    action: null,
+  })
+  const [confirmBusy, setConfirmBusy] = useState(false)
 
   const router = useRouter()
-  const supabase = createClient()
+  const { showToast } = useToast()
+
+  const fetchAllData = useCallback(
+    async (isRefresh = false) => {
+      if (isRefresh) setRefreshing(true)
+      else setLoading(true)
+      setErrorMsg(null)
+
+      try {
+        const [ov, usersRes] = await Promise.all([
+          fetchJsonWithTimeout<OverviewPayload>('/api/public/overview?sort=created&fresh=1'),
+          fetchJsonWithTimeout<{ users: SessionUser[] }>('/api/admin/users'),
+        ])
+        setOverview(ov)
+        setUsersList(usersRes.users)
+        setSelectedWeek((prev) =>
+          prev && ov.weeks.some((w) => w.id === prev) ? prev : ov.weeks[0]?.id ?? ''
+        )
+        setPendingScores({})
+        if (isRefresh) showToast('Đã đồng bộ dữ liệu mới nhất!', 'success')
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Không thể tải dữ liệu quản trị.'
+        setErrorMsg(msg)
+        showToast(msg, 'error')
+      } finally {
+        setLoading(false)
+        setRefreshing(false)
+      }
+    },
+    [showToast]
+  )
 
   useEffect(() => {
-    const userStr = localStorage.getItem('currentUser')
-    if (!userStr) { router.push('/login'); return; }
-    const user = JSON.parse(userStr)
-    if (user.role !== 'admin' && user.role !== 'hoc_sinh') { router.push('/login'); return; }
-    setCurrentUser(user)
-
-    setSelectedClass(TEN_LOP_CO_DINH)
-    fetchAllData(TEN_LOP_CO_DINH)
-  }, [selectedWeek])
-
-  const fetchAllData = async (className?: string) => {
-    setLoading(true)
-    const clsToFetch = className || TEN_LOP_CO_DINH
-    
-    const { data: users } = await supabase.from('users').select('*')
-    if (users) setUsersList(users)
-
-    // Sắp xếp danh sách học sinh theo thời gian tạo để chuẩn khớp với Excel
-    const { data: students } = await supabase.from('students').select('*').eq('class_name', clsToFetch).order('created_at', { ascending: true })
-    if (students) setStudentsList(students)
-
-    const { data: weeks } = await supabase.from('weeks').select('*')
-    if (weeks) {
-      setWeeksList(weeks)
-      if (weeks.length > 0 && !selectedWeek) setSelectedWeek(weeks[0].id)
+    let active = true
+    ;(async () => {
+      try {
+        const me = await fetchJsonWithTimeout<{ user: SessionUser }>('/api/auth/me')
+        if (!active) return
+        if (!me.user) {
+          router.replace('/login')
+          return
+        }
+        if (me.user.role !== 'admin') {
+          if (me.user.role === 'hoc_sinh') router.replace('/student')
+          else if (me.user.role.startsWith('to_truong_')) router.replace('/to-truong')
+          else if (me.user.role === 'pho_ky_luat') router.replace('/pho-ky-luat')
+          else router.replace('/login')
+          return
+        }
+        setCurrentUser(me.user)
+        fetchAllData(false)
+      } catch {
+        if (active) router.replace('/login')
+      }
+    })()
+    return () => {
+      active = false
     }
+  }, [router, fetchAllData])
 
-    const { data: allScores } = await supabase.from('emulation_scores').select('*')
-    if (allScores) setScoresList(allScores)
-
-    const currentWId = selectedWeek || (weeks && weeks.length > 0 ? weeks[0].id : '')
-    if (currentWId) {
-      const { data: imgData, error } = await supabase.from('team_weekly_images').select('*').eq('week_id', currentWId)
-      if (imgData && imgData.length > 0) setTeamImages(imgData)
-      else setTeamImages([])
-    }
-
-    const { data: disc } = await supabase.from('disciplinary_records').select('*').order('created_at', { ascending: false })
-    if (disc) setDisciplinaryList(disc)
-    
-    setLoading(false)
+  const openConfirm = (cfg: Omit<ConfirmState, 'open'>) => {
+    setConfirmState({ ...cfg, open: true })
   }
 
-  const handleLogout = () => { localStorage.removeItem('currentUser'); router.push('/login'); }
+  const runConfirmAction = async (typed?: string) => {
+    if (!confirmState.action) return
+    setConfirmBusy(true)
+    try {
+      await confirmState.action(typed)
+      setConfirmState((prev) => ({ ...prev, open: false, action: null }))
+    } finally {
+      setConfirmBusy(false)
+    }
+  }
 
+  const handleLogout = async () => {
+    await fetch('/api/auth/logout', { method: 'POST' }).catch(() => null)
+    router.push('/login')
+  }
+
+  // ===== TÀI KHOẢN =====
   const handleAddUser = async (e: React.FormEvent) => {
     e.preventDefault()
-    const teamNum = newRole.startsWith('to_truong') ? parseInt(newRole.replace('to_truong_', '')) : 0
-    const { error } = await supabase.from('users').insert([{
-      username: newUsername.trim().toUpperCase(), password: newPassword, full_name: newFullName, role: newRole, team_number: teamNum
-    }])
-    if (error) alert('Lỗi: Trùng tên tài khoản!')
-    else { alert('Tạo thành công!'); setNewUsername(''); setNewPassword(''); setNewFullName(''); fetchAllData(); }
+    try {
+      await fetchJsonWithTimeout('/api/admin/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: newUsername.trim().toUpperCase(),
+          password: newPassword,
+          full_name: newFullName.trim(),
+          role: newRole,
+        }),
+      })
+      showToast('Đã tạo tài khoản mới (mật khẩu đã được băm scrypt an toàn)!', 'success')
+      setNewUsername('')
+      setNewPassword('')
+      setNewFullName('')
+      fetchAllData(false)
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'Lỗi tạo tài khoản!', 'error')
+    }
   }
 
-  const handleDeleteUser = async (id: string) => {
-    if (confirm('Xóa tài khoản này?')) { await supabase.from('users').delete().eq('id', id); fetchAllData(); }
+  const handleDeleteUser = (u: SessionUser) => {
+    openConfirm({
+      title: `Xóa tài khoản ${u.username}?`,
+      description: `Tài khoản "${u.full_name}" (${getRoleLabel(u.role)}) sẽ không thể đăng nhập nữa.`,
+      confirmLabel: 'Xóa tài khoản',
+      action: async () => {
+        try {
+          await fetchJsonWithTimeout('/api/admin/users', {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: u.id }),
+          })
+          showToast(`Đã xóa tài khoản ${u.username}!`, 'success')
+          fetchAllData(false)
+        } catch (err: unknown) {
+          showToast(err instanceof Error ? err.message : 'Lỗi xóa tài khoản!', 'error')
+        }
+      },
+    })
   }
 
+  // ===== HỌC SINH =====
   const handleAddStudent = async (e: React.FormEvent) => {
     e.preventDefault()
-    const { error } = await supabase.from('students').insert([{ 
-      student_code: `HS_${Date.now()}`, full_name: newStudentName, class_name: TEN_LOP_CO_DINH, team_number: newStudentTeam 
-    }])
-    if (error) alert('Lỗi thêm học sinh!'); else { alert('Thêm thành công!'); setNewStudentName(''); fetchAllData(); }
+    try {
+      await fetchJsonWithTimeout('/api/admin/students', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          full_name: newStudentName.trim(),
+          team_number: newStudentTeam,
+        }),
+      })
+      showToast('Đã thêm học sinh mới!', 'success')
+      setNewStudentName('')
+      fetchAllData(false)
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'Lỗi thêm học sinh!', 'error')
+    }
   }
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Lazy-load thư viện xlsx chỉ khi bấm nhập Excel (giảm ~300KB bundle ban đầu)
+  const handleExcelImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
+    e.target.value = ''
     if (!file) return
-    const reader = new FileReader()
-    reader.onload = async (evt) => {
-      try {
-        const buffer = evt.target?.result
-        const wb = XLSX.read(buffer, { type: 'array' })
-        const wsname = wb.SheetNames[0]
-        const ws = wb.Sheets[wsname]
-        const data = XLSX.utils.sheet_to_json(ws, { header: 1 })
-        
-        // Bỏ qua dòng tiêu đề (dòng 1), chỉ lấy dữ liệu
-        const rows = data.slice(1).filter((row: any) => row[1]) // row[1] là Họ Tên
-        const newStudents = rows.map((row: any, index) => {
-          const teamStr = String(row[2] || '1').replace(/\D/g, '') // Tách số từ chữ "Tổ 1"
-          const teamNum = parseInt(teamStr) || 1
-          return {
-            full_name: String(row[1]).trim(),
-            team_number: teamNum,
-            class_name: TEN_LOP_CO_DINH,
-            student_code: `HS_${Date.now()}_${index}`
-          }
-        })
-        if (newStudents.length > 0) {
-          const { error } = await supabase.from('students').insert(newStudents)
-          if (error) alert('Lỗi cơ sở dữ liệu: ' + error.message)
-          else { alert(`Đã nhập thành công ${newStudents.length} học sinh từ Excel!`); fetchAllData(); }
-        } else { alert('Không tìm thấy dữ liệu hợp lệ trong file Excel!') }
-      } catch (error) { alert('Đã xảy ra lỗi khi đọc file Excel!') }
-    }
-    reader.readAsArrayBuffer(file)
-    e.target.value = '' // Reset input
-  }
 
-  const handleDeleteStudent = async (id: string) => {
-    if (confirm('Xóa học sinh này?')) { await supabase.from('students').delete().eq('id', id); fetchAllData(); }
-  }
+    try {
+      const XLSX = await import('xlsx')
+      const buffer = await file.arrayBuffer()
+      const wb = XLSX.read(buffer, { type: 'array' })
+      const ws = wb.Sheets[wb.SheetNames[0]]
+      const data = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1 })
 
-  // TÍNH NĂNG MỚI: Xóa toàn bộ học sinh trong lớp
-  const handleDeleteAllStudents = async () => {
-    const userInput = prompt(`CẢNH BÁO NGUY HIỂM: \nHành động này sẽ XÓA TOÀN BỘ danh sách học sinh lớp ${TEN_LOP_CO_DINH} cùng toàn bộ điểm số của họ. \n\nĐể xác nhận, vui lòng gõ đúng chữ: XOA`);
-    if (userInput === 'XOA') {
-      // 1. Xóa toàn bộ điểm số trước để tránh lỗi khóa ngoại (nếu có)
-      await supabase.from('emulation_scores').delete().neq('id', '00000000-0000-0000-0000-000000000000')
-      // 2. Xóa học sinh
-      await supabase.from('students').delete().eq('class_name', TEN_LOP_CO_DINH)
-      
-      alert('Đã xóa sạch danh sách học sinh!');
-      fetchAllData();
-    } else if (userInput !== null) {
-      alert('Bạn gõ chưa đúng chữ "XOA". Hủy lệnh.');
+      const rows = data.slice(1).filter((row) => Array.isArray(row) && row[1])
+      const students = rows.map((row) => {
+        const teamStr = String(row[2] ?? '1').replace(/\D/g, '')
+        return {
+          full_name: String(row[1]).trim(),
+          team_number: Math.max(1, Math.min(4, parseInt(teamStr, 10) || 1)),
+        }
+      })
+
+      if (students.length === 0) {
+        showToast('Không tìm thấy dữ liệu hợp lệ (cột B: Họ Tên, cột C: Tổ) trong file Excel!', 'warning')
+        return
+      }
+
+      const res = await fetchJsonWithTimeout<{ count: number }>('/api/admin/students', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ students }),
+      })
+      showToast(`Đã nhập thành công ${res.count} học sinh từ Excel!`, 'success')
+      fetchAllData(false)
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'Lỗi đọc file Excel!', 'error')
     }
   }
 
+  const handleDeleteStudent = (id: string, fullName: string) => {
+    openConfirm({
+      title: 'Xóa học sinh?',
+      description: `Bạn có chắc muốn xóa học sinh "${fullName}" và điểm liên quan khỏi lớp ${TEN_LOP_CO_DINH}?`,
+      confirmLabel: 'Xóa học sinh',
+      action: async () => {
+        try {
+          await fetchJsonWithTimeout('/api/admin/students', {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id }),
+          })
+          showToast(`Đã xóa học sinh ${fullName}!`, 'success')
+          fetchAllData(false)
+        } catch (err: unknown) {
+          showToast(err instanceof Error ? err.message : 'Lỗi xóa học sinh!', 'error')
+        }
+      },
+    })
+  }
+
+  const handleDeleteAllStudents = () => {
+    openConfirm({
+      title: `Xóa toàn bộ học sinh lớp ${TEN_LOP_CO_DINH}?`,
+      description:
+        'CẢNH BÁO NGUY HIỂM: Hành động này sẽ XÓA SẠCH danh sách học sinh cùng toàn bộ điểm thi đua của họ và không thể khôi phục!',
+      confirmLabel: 'Xóa sạch danh sách',
+      requireText: 'XOA',
+      action: async (typed) => {
+        try {
+          await fetchJsonWithTimeout('/api/admin/students', {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ deleteAll: true, confirmText: typed }),
+          })
+          showToast('Đã xóa sạch danh sách học sinh!', 'success')
+          fetchAllData(false)
+        } catch (err: unknown) {
+          showToast(err instanceof Error ? err.message : 'Lỗi xóa danh sách!', 'error')
+        }
+      },
+    })
+  }
+
+  // ===== TUẦN HỌC =====
   const handleAddWeek = async (e: React.FormEvent) => {
     e.preventDefault()
-    const { error } = await supabase.from('weeks').insert([{ week_name: newWeekName, semester: newWeekSemester, period: newWeekPeriod }])
-    if (error) alert('Lỗi thêm tuần!'); else { alert('Thêm tuần thành công!'); setNewWeekName(''); fetchAllData(); }
-  }
-
-  const getEvaluation = (score: number) => {
-    if (score < 50) return 'Y'; if (score <= 64) return 'TB'; if (score <= 79) return 'K'; return 'T';
-  }
-  
-  const handleScoreUpdate = async (studentId: string, scoreVal: number) => {
-    const evalVal = getEvaluation(scoreVal)
-    const existing = scoresList.find(s => s.student_id === studentId && s.week_id === selectedWeek)
-    
-    if (existing) {
-      await supabase.from('emulation_scores').update({ score: scoreVal, evaluation: evalVal }).eq('id', existing.id)
-    } else {
-      await supabase.from('emulation_scores').insert([{ student_id: studentId, week_id: selectedWeek, score: scoreVal, evaluation: evalVal }])
+    try {
+      await fetchJsonWithTimeout('/api/admin/weeks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          week_name: newWeekName.trim(),
+          semester: newWeekSemester,
+          period: newWeekPeriod,
+        }),
+      })
+      showToast('Đã thêm tuần học mới!', 'success')
+      setNewWeekName('')
+      fetchAllData(false)
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'Lỗi thêm tuần!', 'error')
     }
-    fetchAllData()
   }
 
-  const handleDeleteTeamImage = async (imageId: string) => {
-    if (!confirm('Thầy/Cô có chắc chắn muốn xóa ảnh này?')) return
-    await supabase.from('team_weekly_images').delete().eq('id', imageId)
-    fetchAllData(); alert('Đã xóa ảnh!')
-  }
-
-  const handleDeleteDisciplinary = async (id: string) => {
-    if (!confirm('Xóa kỷ luật này?')) return
-    await supabase.from('disciplinary_records').delete().eq('id', id)
-    fetchAllData()
-  }
-
-  const exportToExcel = () => {
-    let csv = "STT,Họ và Tên,Tổ,Tổng Điểm,Xếp Loại\n"
-    studentsList.forEach((st, idx) => {
-      const sc = scoresList.find(s => s.student_id === st.id && s.week_id === selectedWeek) || { score: 100, evaluation: 'T' }
-      csv += `${idx + 1},"${st.full_name}",Tổ ${st.team_number},${sc.score},${sc.evaluation}\n`
+  const handleDeleteWeek = (id: string, name: string) => {
+    openConfirm({
+      title: `Xóa ${name}?`,
+      description: 'Xóa tuần học này sẽ xóa kèm điểm và ảnh minh chứng thuộc tuần đó.',
+      confirmLabel: 'Xóa tuần',
+      action: async () => {
+        try {
+          await fetchJsonWithTimeout('/api/admin/weeks', {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id }),
+          })
+          showToast(`Đã xóa ${name}!`, 'success')
+          fetchAllData(false)
+        } catch (err: unknown) {
+          showToast(err instanceof Error ? err.message : 'Lỗi xóa tuần!', 'error')
+        }
+      },
     })
-    const blob = new Blob(["\uFEFF" + csv], { type: 'text/csv;charset=utf-8;' })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement("a")
-    link.href = url
-    link.setAttribute("download", `bao_cao_${TEN_LOP_CO_DINH}.csv`)
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
   }
 
-  const handleResetSystem = async () => {
-    if (resetPasswordInput !== 'luuvanglien0410') { alert('Sai mật khẩu Admin!'); return; }
-    if (confirm('Xóa sạch dữ liệu cũ?')) {
-      await supabase.from('emulation_scores').delete().neq('score', -999)
-      await supabase.from('disciplinary_records').delete().neq('id', '00000000-0000-0000-0000-000000000000')
-      await supabase.from('team_weekly_images').delete().neq('id', '00000000-0000-0000-0000-000000000000')
-      alert('Đã làm mới hệ thống!')
-      setResetPasswordInput('')
-      router.push('/')
+  // ===== CHỈNH ĐIỂM HÀNG LOẠT =====
+  const handleLocalScoreEdit = (studentId: string, rawVal: string) => {
+    const val = sanitizeScore(parseFloat(rawVal) || 0)
+    setPendingScores((prev) => ({ ...prev, [studentId]: val }))
+  }
+
+  const handleSavePendingScores = async () => {
+    const entries = Object.entries(pendingScores)
+    if (entries.length === 0 || !selectedWeek) return
+    setSavingScores(true)
+    try {
+      await fetchJsonWithTimeout('/api/scores', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          weekId: selectedWeek,
+          items: entries.map(([student_id, score]) => ({ student_id, score })),
+        }),
+      })
+      showToast(`Đã lưu ${entries.length} thay đổi điểm thành công!`, 'success')
+      setPendingScores({})
+      fetchAllData(false)
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'Lỗi lưu điểm!', 'error')
+    } finally {
+      setSavingScores(false)
     }
   }
+
+  // ===== ẢNH & KỶ LUẬT =====
+  const handleDeleteTeamImage = (imageId: string) => {
+    openConfirm({
+      title: 'Xóa ảnh minh chứng?',
+      description: 'Ảnh minh chứng này sẽ bị gỡ khỏi tuần hiện tại và dọn khỏi Storage.',
+      confirmLabel: 'Xóa ảnh',
+      action: async () => {
+        try {
+          await fetchJsonWithTimeout('/api/upload', {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ imageId }),
+          })
+          showToast('Đã xóa ảnh minh chứng!', 'success')
+          fetchAllData(false)
+        } catch (err: unknown) {
+          showToast(err instanceof Error ? err.message : 'Lỗi xóa ảnh!', 'error')
+        }
+      },
+    })
+  }
+
+  const handleDeleteDisciplinary = (id: string) => {
+    openConfirm({
+      title: 'Xóa bản ghi kỷ luật?',
+      description: 'Bản ghi này sẽ bị xóa khỏi Sổ Kỷ Luật GVBM.',
+      confirmLabel: 'Xóa bản ghi',
+      action: async () => {
+        try {
+          await fetchJsonWithTimeout('/api/disciplinary', {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id }),
+          })
+          showToast('Đã xóa bản ghi kỷ luật!', 'success')
+          fetchAllData(false)
+        } catch (err: unknown) {
+          showToast(err instanceof Error ? err.message : 'Lỗi xóa bản ghi!', 'error')
+        }
+      },
+    })
+  }
+
+  // ===== MEMOIZED DATA =====
+  const activeWeekObj = useMemo(
+    () => overview.weeks.find((w) => w.id === selectedWeek),
+    [overview.weeks, selectedWeek]
+  )
+
+  const weekScoreMap = useMemo(() => {
+    const map = new Map<string, { score: number; evaluation: string }>()
+    for (const s of overview.scores) {
+      if (s.week_id === selectedWeek) {
+        map.set(s.student_id, { score: Number(s.score), evaluation: s.evaluation })
+      }
+    }
+    return map
+  }, [overview.scores, selectedWeek])
+
+  const weekAnalytics = useMemo(
+    () => computeWeekAnalytics(overview.students, overview.scores, selectedWeek),
+    [overview.students, overview.scores, selectedWeek]
+  )
+
+  const currentWeekImages = useMemo(
+    () => overview.teamImages.filter((img) => img.week_id === selectedWeek),
+    [overview.teamImages, selectedWeek]
+  )
+
+  const filteredStudents = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    return overview.students.filter((st) => {
+      if (teamFilter > 0 && st.team_number !== teamFilter) return false
+      if (q && !st.full_name.toLowerCase().includes(q)) return false
+      return true
+    })
+  }, [overview.students, searchQuery, teamFilter])
+
+  const periodSummaryRows = useMemo(() => {
+    const filteredWeeks = filterWeeksByPeriod(overview.weeks, selectedPeriod)
+    const weekIds = new Set(filteredWeeks.map((w) => w.id))
+    const byStudentWeek = new Map<string, number>()
+    for (const s of overview.scores) {
+      if (weekIds.has(s.week_id)) {
+        byStudentWeek.set(`${s.student_id}::${s.week_id}`, Number(s.score))
+      }
+    }
+    return filteredStudents.map((st) => {
+      const vals = filteredWeeks.map((w) => {
+        const v = byStudentWeek.get(`${st.id}::${w.id}`)
+        return v !== undefined && Number.isFinite(v) ? v : 100
+      })
+      const avgScore =
+        vals.length > 0 ? Math.round(vals.reduce((a, b) => a + b, 0) / vals.length) : 100
+      return {
+        student: st,
+        avgScore,
+        evaluation: calculateEvaluation(avgScore),
+      }
+    })
+  }, [overview.weeks, overview.scores, selectedPeriod, filteredStudents])
+
+  // ===== XUẤT EXCEL (.XLSX) LAZY-LOADED =====
+  const exportWeekToExcel = async () => {
+    try {
+      const XLSX = await import('xlsx')
+      const activeWeek = overview.weeks.find((w) => w.id === selectedWeek)
+      const rows = overview.students.map((st, idx) => {
+        const score =
+          pendingScores[st.id] ?? weekScoreMap.get(st.id)?.score ?? 100
+        return {
+          STT: idx + 1,
+          'Họ và Tên': st.full_name,
+          Tổ: `Tổ ${st.team_number}`,
+          'Tổng Điểm': score,
+          'Xếp Loại': calculateEvaluation(score),
+        }
+      })
+      const ws = XLSX.utils.json_to_sheet(rows)
+      const wb = XLSX.utils.book_new()
+      XLSX.utils.book_append_sheet(wb, ws, 'ThiDuaTuan')
+      const safeName = (activeWeek?.week_name || 'tuan').replace(/[^\w\d]+/g, '_')
+      XLSX.writeFile(wb, `bao_cao_${TEN_LOP_CO_DINH}_${safeName}.xlsx`)
+      showToast('Đã xuất file Excel (.xlsx) chuẩn tiếng Việt!', 'success')
+    } catch {
+      showToast('Không thể xuất file Excel.', 'error')
+    }
+  }
+
+  const exportPeriodToExcel = async () => {
+    try {
+      const XLSX = await import('xlsx')
+      const rows = periodSummaryRows.map((r, idx) => ({
+        STT: idx + 1,
+        'Họ và Tên': r.student.full_name,
+        Tổ: `Tổ ${r.student.team_number}`,
+        'Đợt Thống Kê': selectedPeriod,
+        'Điểm Trung Bình': r.avgScore,
+        'Xếp Loại': r.evaluation,
+      }))
+      const ws = XLSX.utils.json_to_sheet(rows)
+      const wb = XLSX.utils.book_new()
+      XLSX.utils.book_append_sheet(wb, ws, 'ThongKeDot')
+      XLSX.writeFile(wb, `thong_ke_dot_${TEN_LOP_CO_DINH}.xlsx`)
+      showToast('Đã xuất file Excel thống kê Đợt!', 'success')
+    } catch {
+      showToast('Không thể xuất file Excel.', 'error')
+    }
+  }
+
+  // ===== RESET HỆ THỐNG (XÁC THỰC TRÊN SERVER) =====
+  const handleResetSystem = () => {
+    if (!resetPasswordInput.trim()) {
+      showToast('Vui lòng nhập mật khẩu xác nhận Admin trước!', 'warning')
+      return
+    }
+    openConfirm({
+      title: 'Xác nhận làm mới toàn bộ dữ liệu?',
+      description:
+        'Toàn bộ điểm thi đua, ảnh minh chứng và sổ kỷ luật sẽ bị xóa sạch để bắt đầu kỳ mới. Danh sách tài khoản & học sinh vẫn được giữ nguyên.',
+      confirmLabel: 'Xác nhận xóa dữ liệu',
+      action: async () => {
+        try {
+          await fetchJsonWithTimeout('/api/admin/reset', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: resetPasswordInput }),
+          })
+          setResetPasswordInput('')
+          showToast('Đã làm mới hệ thống thành công!', 'success')
+          fetchAllData(false)
+        } catch (err: unknown) {
+          showToast(err instanceof Error ? err.message : 'Xác thực thất bại!', 'error')
+        }
+      },
+    })
+  }
+
+  const checkHealthNow = async () => {
+    setHealthStatus('Đang kiểm tra kết nối Supabase...')
+    try {
+      const res = await fetchJsonWithTimeout<{ ok: boolean; region: string; timestamp: string }>(
+        '/api/health'
+      )
+      setHealthStatus(`Hoạt động tốt • Region: ${res.region} • ${new Date(res.timestamp).toLocaleTimeString('vi-VN')}`)
+      showToast('Kết nối Supabase & Vercel Function khỏe mạnh!', 'success')
+    } catch (err: unknown) {
+      setHealthStatus(err instanceof Error ? err.message : 'Lỗi kết nối')
+      showToast('Kiểm tra /api/health thất bại!', 'error')
+    }
+  }
+
+  const pendingCount = Object.keys(pendingScores).length
+
+  const NAV_TABS: Array<{ id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+    { id: 'home', label: 'Tổng quan', icon: Home },
+    { id: 'results', label: 'Thi đua Tuần', icon: Award },
+    { id: 'periods', label: 'Thống kê Đợt', icon: BarChart3 },
+    { id: 'teachers', label: `Kỷ luật (${overview.disciplinary.length})`, icon: BookOpen },
+    { id: 'students', label: `Học sinh (${overview.students.length})`, icon: Users },
+    { id: 'weeks', label: `Tuần (${overview.weeks.length})`, icon: Calendar },
+    { id: 'accounts', label: `Tài khoản (${usersList.length})`, icon: ShieldAlert },
+    { id: 'settings', label: 'Cài đặt', icon: Settings },
+  ]
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-pink-50 via-purple-50 to-indigo-50 flex flex-col font-sans selection:bg-pink-200">
-      <header className="bg-white/70 backdrop-blur-xl border-b border-white/50 px-3 sm:px-6 py-3 sm:py-4 flex flex-wrap justify-between items-center gap-2 shadow-[0_4px_30px_rgba(0,0,0,0.03)] sticky top-0 z-40">
-        <div className="flex items-center space-x-2.5 sm:space-x-3.5">
-          <div className="bg-gradient-to-tr from-purple-500 to-pink-400 text-white p-2 sm:p-2.5 rounded-[1.25rem] shadow-lg shadow-pink-200">
-            <ShieldAlert className="h-5 w-5 sm:h-6 sm:w-6" />
+    <div className="min-h-screen flex flex-col">
+      <header className="bg-white/85 backdrop-blur-xl border-b-2 border-purple-100 sticky top-0 z-40 shadow-sm">
+        <FairyLightsStrip count={16} />
+        <div className="max-w-6xl mx-auto px-3 sm:px-6 py-2.5 flex flex-wrap justify-between items-center gap-2">
+          <div className="flex items-center gap-2.5 sm:gap-3">
+            <div className="bg-gradient-to-tr from-purple-600 to-pink-500 text-white p-2 rounded-2xl shadow-md shadow-pink-200 animate-wiggle-fun">
+              <ShieldAlert className="h-5 w-5 sm:h-6 sm:w-6" />
+            </div>
+            <div>
+              <h1 className="text-base sm:text-xl font-black text-gradient-flow leading-tight">
+                Bảng Quản Trị GVCN
+              </h1>
+              <p className="text-[11px] text-purple-600 font-extrabold uppercase tracking-wider">
+                Lớp {TEN_LOP_CO_DINH} — {TEN_GVCN}
+              </p>
+            </div>
           </div>
-          <div>
-            <h1 className="text-base sm:text-xl font-extrabold bg-clip-text text-transparent bg-gradient-to-r from-purple-700 to-pink-600 tracking-tight">
-              {currentUser?.role === 'hoc_sinh' ? 'Tra Cứu Dữ Liệu' : 'Quản Trị Viên'}
-            </h1>
-            <p className="text-[10px] sm:text-[11px] text-purple-500 font-bold uppercase tracking-wider">GVCN: TRẦN VĂN LIỆU</p>
+
+          <div className="flex items-center gap-2">
+            <a
+              href={SAO_DO_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn-3d btn-3d-sky text-white px-3.5 py-2 rounded-2xl text-xs font-extrabold flex items-center gap-1.5"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Sao Đỏ</span>
+            </a>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="btn-3d btn-3d-white text-rose-500 px-3.5 py-2 rounded-2xl text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span>Đăng xuất</span>
+            </button>
           </div>
         </div>
-        <div className="flex items-center space-x-1.5 sm:space-x-3">
-          {currentTab !== 'home' && (
-            <button onClick={() => setCurrentTab('home')} className="bg-white/80 hover:bg-white text-purple-600 px-3 sm:px-4 py-2 sm:py-2.5 rounded-full text-xs font-bold cursor-pointer transition-all shadow-sm hover:shadow-md border border-purple-100 flex items-center">
-              <Home className="h-3.5 w-3.5 sm:h-4 sm:w-4 mr-1 sm:mr-1.5" />Trang chủ
-            </button>
-          )}
-          <div className="px-3 sm:px-5 py-2 sm:py-2.5 bg-gradient-to-r from-purple-100 to-pink-100 rounded-full font-black text-purple-800 text-xs shadow-inner border border-white/60">
-            Lớp: {TEN_LOP_CO_DINH}
-          </div>
-          <button onClick={handleLogout} className="bg-red-50 hover:bg-red-500 hover:text-white text-red-500 px-3 sm:px-4 py-2 sm:py-2.5 rounded-full text-xs font-bold cursor-pointer transition-all shadow-sm flex items-center border border-red-100">
-            <LogOut className="h-3.5 w-3.5 sm:h-4 sm:w-4 mr-1 sm:mr-1.5" />Đăng xuất
-          </button>
+
+        {/* Điều hướng nhanh dạng Pills */}
+        <div className="max-w-6xl mx-auto px-3 sm:px-6 pb-2.5 flex items-center gap-1.5 overflow-x-auto">
+          {NAV_TABS.map((t) => {
+            const Icon = t.icon
+            const active = currentTab === t.id
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setCurrentTab(t.id)}
+                className={`btn-3d flex items-center gap-1.5 px-3.5 py-2 rounded-2xl text-xs font-extrabold whitespace-nowrap cursor-pointer ${
+                  active
+                    ? 'btn-3d-purple text-white'
+                    : 'btn-3d-white text-slate-600 hover:text-purple-700'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                <span>{t.label}</span>
+              </button>
+            )
+          })}
         </div>
       </header>
 
-      <main className="flex-1 max-w-6xl w-full mx-auto p-2.5 sm:p-6 md:p-8 space-y-6 sm:space-y-8">
-        {currentTab === 'home' && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6">
-            {[
-              { id: 'results', title: 'Kết quả Thi đua Tuần', icon: Award, desc: 'Chấm điểm và xem ảnh.', isStudentOk: true, color: 'from-pink-400 to-rose-400', shadow: 'shadow-pink-100' },
-              { id: 'periods', title: 'Thống kê theo Đợt', icon: BarChart3, desc: 'Tính điểm trung bình cộng.', isStudentOk: true, color: 'from-purple-400 to-indigo-400', shadow: 'shadow-purple-100' },
-              { id: 'saodo', title: 'Tra cứu Sao Đỏ', icon: ExternalLink, desc: 'Liên kết tra cứu trường.', isStudentOk: true, color: 'from-blue-400 to-cyan-400', shadow: 'shadow-blue-100' },
-              { id: 'teachers', title: 'Sổ kỷ luật GVBM', icon: BookOpen, desc: 'Xem vi phạm bộ môn.', isStudentOk: true, color: 'from-orange-400 to-amber-400', shadow: 'shadow-orange-100' },
-              { id: 'accounts', title: 'Quản lý Tài khoản', icon: Users, desc: 'Thêm, sửa, xóa tài khoản.', isStudentOk: false, color: 'from-emerald-400 to-teal-400', shadow: 'shadow-emerald-100' },
-              { id: 'students', title: `Danh sách Học sinh`, icon: Users, desc: 'Cập nhật danh sách tổ.', isStudentOk: false, color: 'from-sky-400 to-blue-500', shadow: 'shadow-sky-100' },
-              { id: 'weeks', title: 'Thời gian & Tuần', icon: Calendar, desc: 'Thêm tuần và đợt đánh giá.', isStudentOk: false, color: 'from-violet-400 to-purple-500', shadow: 'shadow-violet-100' },
-              { id: 'settings', title: 'Cài đặt Dữ liệu', icon: Settings, desc: 'Làm mới dữ liệu hệ thống.', isStudentOk: false, color: 'from-slate-400 to-gray-500', shadow: 'shadow-slate-100' },
-            ]
-            .filter(c => currentUser?.role === 'admin' || c.isStudentOk)
-            .map(c => {
-              const Icon = c.icon
-              return (
-                <div key={c.id} onClick={() => setCurrentTab(c.id)} className="bg-white/60 backdrop-blur-xl p-6 sm:p-7 rounded-[2rem] shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-white hover:bg-white/90 hover:shadow-2xl hover:-translate-y-2 transition-all duration-300 cursor-pointer flex flex-col justify-between space-y-5 group relative overflow-hidden">
-                  <div className={`absolute top-0 right-0 w-32 h-32 bg-gradient-to-br ${c.color} opacity-5 rounded-bl-full transition-transform group-hover:scale-110`} />
-                  <div className={`bg-gradient-to-br ${c.color} text-white p-3.5 rounded-2xl w-fit shadow-lg ${c.shadow} transform group-hover:rotate-6 transition-transform`}>
-                    <Icon className="h-6 w-6" />
-                  </div>
-                  <div>
-                    <h3 className="font-extrabold text-slate-800 text-lg tracking-tight">{c.title}</h3>
-                    <p className="text-xs text-slate-500 font-medium mt-1.5">{c.desc}</p>
-                  </div>
+      <main className="flex-1 max-w-6xl w-full mx-auto p-3 sm:p-6 space-y-5">
+        {errorMsg && !loading && (
+          <ErrorRetryCard message={errorMsg} onRetry={() => fetchAllData(true)} />
+        )}
+
+        {/* TAB: TỔNG QUAN */}
+        {currentTab === 'home' && !errorMsg && (
+          <div className="space-y-5">
+            {loading ? (
+              <StatsSkeleton />
+            ) : (
+              <QuickStatsBar
+                analytics={weekAnalytics}
+                weekLabel={activeWeekObj?.week_name}
+                showRanking
+              />
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 sm:gap-4">
+              {[
+                { id: 'results' as const, title: 'Thi đua Tuần', desc: 'Chấm điểm, xem ảnh & xuất Excel', icon: Award, gradient: 'from-pink-500 to-rose-500' },
+                { id: 'periods' as const, title: 'Thống kê Đợt', desc: 'Tính điểm TB học kỳ & cả năm', icon: BarChart3, gradient: 'from-purple-500 to-indigo-500' },
+                { id: 'teachers' as const, title: 'Sổ kỷ luật GVBM', desc: `${overview.disciplinary.length} bản ghi đang lưu`, icon: BookOpen, gradient: 'from-amber-400 to-orange-500' },
+                { id: 'students' as const, title: 'Danh sách Học sinh', desc: `${overview.students.length} HS — Nhập Excel siêu nhanh`, icon: Users, gradient: 'from-sky-400 to-blue-500' },
+                { id: 'weeks' as const, title: 'Tuần & Đợt', desc: `${overview.weeks.length} tuần đã thiết lập`, icon: Calendar, gradient: 'from-violet-500 to-purple-600' },
+                { id: 'accounts' as const, title: 'Quản lý Tài khoản', desc: `${usersList.length} tài khoản mã hóa scrypt`, icon: ShieldAlert, gradient: 'from-emerald-400 to-teal-500' },
+                { id: 'settings' as const, title: 'Cài đặt & Bảo trì', desc: 'Kiểm tra hệ thống & làm mới kỳ', icon: Settings, gradient: 'from-slate-500 to-slate-700' },
+              ].map((card) => {
+                const Icon = card.icon
+                return (
+                  <button
+                    key={card.id}
+                    type="button"
+                    onClick={() => setCurrentTab(card.id)}
+                    className="text-left card-study p-5 rounded-[2rem] hover:-translate-y-1.5 transition-all cursor-pointer flex flex-col justify-between gap-4 group"
+                  >
+                    <div
+                      className={`bg-gradient-to-br ${card.gradient} text-white p-3 rounded-2xl w-fit shadow-md group-hover:scale-110 transition-transform`}
+                    >
+                      <Icon className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <h3 className="font-black text-slate-800 text-base">{card.title}</h3>
+                      <p className="text-xs text-slate-500 font-bold mt-1">{card.desc}</p>
+                    </div>
+                  </button>
+                )
+              })}
+              <a
+                href={SAO_DO_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-left card-study p-5 rounded-[2rem] hover:-translate-y-1.5 transition-all flex flex-col justify-between gap-4 group"
+              >
+                <div className="bg-gradient-to-br from-cyan-400 to-blue-500 text-white p-3 rounded-2xl w-fit shadow-md group-hover:scale-110 transition-transform">
+                  <ExternalLink className="h-5 w-5" />
                 </div>
-              )
-            })}
-          </div>
-        )}
-
-        {currentTab === 'accounts' && currentUser?.role === 'admin' && (
-          <div className="bg-white/70 backdrop-blur-xl p-5 sm:p-8 rounded-[2.5rem] shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-white space-y-8">
-            <h3 className="text-xl font-extrabold text-slate-800 tracking-tight">Cấp tài khoản mới</h3>
-            <form onSubmit={handleAddUser} className="grid grid-cols-1 md:grid-cols-5 gap-4">
-              <input type="text" placeholder="Mã TK" value={newUsername} onChange={e => setNewUsername(e.target.value)} required className="px-5 py-3.5 bg-white/80 border border-purple-100 rounded-full text-xs font-bold uppercase outline-none focus:ring-4 focus:ring-purple-500/20 transition-all shadow-inner" />
-              <input type="text" placeholder="Mật khẩu" value={newPassword} onChange={e => setNewPassword(e.target.value)} required className="px-5 py-3.5 bg-white/80 border border-purple-100 rounded-full text-xs font-bold outline-none focus:ring-4 focus:ring-purple-500/20 transition-all shadow-inner" />
-              <input type="text" placeholder="Họ tên" value={newFullName} onChange={e => setNewFullName(e.target.value)} required className="px-5 py-3.5 bg-white/80 border border-purple-100 rounded-full text-xs font-bold outline-none focus:ring-4 focus:ring-purple-500/20 transition-all shadow-inner" />
-              <select value={newRole} onChange={e => setNewRole(e.target.value)} className="px-5 py-3.5 bg-white/80 border border-purple-100 rounded-full text-xs font-bold outline-none cursor-pointer focus:ring-4 focus:ring-purple-500/20 transition-all shadow-inner text-slate-700">
-                <option value="hoc_sinh">Học sinh (Chỉ xem)</option>
-                <option value="to_truong_1">Tổ trưởng 1</option>
-                <option value="to_truong_2">Tổ trưởng 2</option>
-                <option value="to_truong_3">Tổ trưởng 3</option>
-                <option value="to_truong_4">Tổ trưởng 4</option>
-                <option value="pho_ky_luat">Phó kỷ luật</option>
-              </select>
-              <button type="submit" className="bg-gradient-to-r from-purple-500 to-pink-500 hover:from-purple-600 hover:to-pink-600 text-white font-extrabold px-6 py-3.5 rounded-full shadow-lg shadow-pink-200 transition transform hover:-translate-y-1 cursor-pointer flex items-center justify-center">
-                <Plus className="h-4 w-4 mr-1.5"/>Tạo mới
-              </button>
-            </form>
-            <div className="overflow-x-auto rounded-[2rem] border border-purple-100 bg-white/50 backdrop-blur-sm shadow-sm">
-              <table className="w-full text-left border-collapse">
-                <thead><tr className="bg-purple-100/50 text-purple-800 text-xs font-extrabold tracking-wide"><th className="p-4 sm:p-5 sm:pl-8">STT</th><th className="p-4 sm:p-5">Mã TK</th><th className="p-4 sm:p-5">Họ tên</th><th className="p-4 sm:p-5">Quyền</th><th className="p-4 sm:p-5 text-center sm:pr-8">Xóa</th></tr></thead>
-                <tbody className="divide-y divide-purple-50 text-xs font-medium text-slate-700">
-                  {usersList.map((u, i) => (
-                    <tr key={u.id} className="hover:bg-white/80 transition-colors"><td className="p-4 sm:p-5 sm:pl-8 font-bold text-slate-500">{i+1}</td><td className="p-4 sm:p-5 font-extrabold text-pink-600">{u.username}</td><td className="p-4 sm:p-5">{u.full_name}</td><td className="p-4 sm:p-5 uppercase text-[11px] font-bold text-indigo-500">{u.role}</td><td className="p-4 sm:p-5 text-center sm:pr-8">{u.username !== 'ADMIN' && (<button onClick={() => handleDeleteUser(u.id)} className="text-rose-400 hover:text-white hover:bg-rose-500 p-2.5 rounded-full transition-all cursor-pointer shadow-sm"><Trash2 className="h-4 w-4 mx-auto" /></button>)}</td></tr>
-                  ))}
-                </tbody>
-              </table>
+                <div>
+                  <h3 className="font-black text-slate-800 text-base">Tra cứu Sao Đỏ</h3>
+                  <p className="text-xs text-slate-500 font-bold mt-1">
+                    Mở cổng tổng hợp nề nếp trường
+                  </p>
+                </div>
+              </a>
             </div>
           </div>
         )}
 
-        {currentTab === 'students' && currentUser?.role === 'admin' && (
-          <div className="bg-white/70 backdrop-blur-xl p-5 sm:p-8 rounded-[2.5rem] shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-white space-y-8">
-            <h3 className="text-xl font-extrabold text-slate-800 tracking-tight">Quản lý Học sinh lớp {TEN_LOP_CO_DINH}</h3>
-            
-            <form onSubmit={handleAddStudent} className="grid grid-cols-1 md:grid-cols-12 gap-4 items-center">
-              <input type="text" placeholder="Nhập Họ Tên HS thủ công..." value={newStudentName} onChange={e => setNewStudentName(e.target.value)} required className="md:col-span-5 px-5 py-3.5 bg-white/80 border border-purple-100 rounded-full text-xs font-bold outline-none focus:ring-4 focus:ring-purple-500/20 transition-all shadow-inner" />
-              <select value={newStudentTeam} onChange={e => setNewStudentTeam(parseInt(e.target.value))} className="md:col-span-2 px-5 py-3.5 bg-white/80 border border-purple-100 rounded-full text-xs font-bold outline-none cursor-pointer focus:ring-4 focus:ring-purple-500/20 transition-all shadow-inner text-slate-700">
-                <option value={1}>Tổ 1</option><option value={2}>Tổ 2</option><option value={3}>Tổ 3</option><option value={4}>Tổ 4</option>
-              </select>
-              <div className="md:col-span-5 flex space-x-2">
-                <button type="submit" className="flex-1 bg-gradient-to-r from-indigo-500 to-purple-500 hover:from-indigo-600 hover:to-purple-600 text-white font-extrabold px-3 py-3.5 rounded-full shadow-lg shadow-indigo-200 transition transform hover:-translate-y-1 cursor-pointer flex items-center justify-center text-xs">
-                  <Plus className="h-4 w-4 mr-1.5"/>Thêm
-                </button>
-                <label className="flex-1 bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-600 hover:to-teal-600 text-white font-extrabold px-3 py-3.5 rounded-full shadow-lg shadow-teal-200 transition transform hover:-translate-y-1 cursor-pointer flex items-center justify-center text-xs text-center">
-                  <Upload className="h-4 w-4 mr-1.5"/> Excel
-                  <input type="file" accept=".xlsx, .xls" onChange={handleFileUpload} className="hidden" />
-                </label>
-                <button type="button" onClick={handleDeleteAllStudents} className="flex-1 bg-gradient-to-r from-rose-500 to-red-500 hover:from-rose-600 hover:to-red-600 text-white font-extrabold px-3 py-3.5 rounded-full shadow-lg shadow-rose-200 transition transform hover:-translate-y-1 cursor-pointer flex items-center justify-center text-xs">
-                  <AlertOctagon className="h-4 w-4 mr-1.5"/>Xóa tất cả
-                </button>
-              </div>
-            </form>
-            
-            <div className="overflow-x-auto rounded-[2rem] border border-purple-100 bg-white/50 backdrop-blur-sm shadow-sm mt-6">
-              <table className="w-full text-left border-collapse">
-                <thead><tr className="bg-purple-100/50 text-purple-800 text-xs font-extrabold tracking-wide"><th className="p-4 sm:p-5 sm:pl-8 w-20 sm:w-24">STT</th><th className="p-4 sm:p-5">Họ tên</th><th className="p-4 sm:p-5">Tổ</th><th className="p-4 sm:p-5 text-center sm:pr-8 w-20 sm:w-24">Xóa</th></tr></thead>
-                <tbody className="divide-y divide-purple-50 text-xs font-medium text-slate-700">
-                  {studentsList.map((st, i) => (
-                    <tr key={st.id} className="hover:bg-white/80 transition-colors">
-                      <td className="p-4 sm:p-5 sm:pl-8 font-bold text-slate-500">{i+1}</td>
-                      <td className="p-4 sm:p-5 font-bold text-slate-800">{st.full_name}</td>
-                      <td className="p-4 sm:p-5 font-semibold text-pink-600">Tổ {st.team_number}</td>
-                      <td className="p-4 sm:p-5 text-center sm:pr-8"><button onClick={() => handleDeleteStudent(st.id)} className="text-rose-400 hover:text-white hover:bg-rose-500 p-2.5 rounded-full transition-all cursor-pointer shadow-sm"><Trash2 className="h-4 w-4 mx-auto" /></button></td>
-                    </tr>
-                  ))}
-                  {studentsList.length === 0 && (
-                    <tr><td colSpan={4} className="p-8 text-center text-slate-400 font-bold text-sm">Chưa có học sinh nào. Hãy tải file Excel hoặc thêm thủ công.</td></tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
+        {/* TAB: KẾT QUẢ THI ĐUA TUẦN */}
+        {currentTab === 'results' && !errorMsg && (
+          <div className="space-y-5">
+            {!loading && (
+              <QuickStatsBar
+                analytics={weekAnalytics}
+                weekLabel={activeWeekObj?.week_name}
+                showRanking
+              />
+            )}
 
-        {currentTab === 'weeks' && currentUser?.role === 'admin' && (
-          <div className="bg-white/70 backdrop-blur-xl p-5 sm:p-8 rounded-[2.5rem] shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-white space-y-8">
-            <h3 className="text-xl font-extrabold text-slate-800 tracking-tight">Thêm Tuần & Thời Gian</h3>
-            <form onSubmit={handleAddWeek} className="grid grid-cols-1 md:grid-cols-4 gap-4">
-              <input type="text" placeholder="VD: Tuần 1 - 07/09" value={newWeekName} onChange={e => setNewWeekName(e.target.value)} required className="px-5 py-3.5 bg-white/80 border border-purple-100 rounded-full text-xs font-bold outline-none focus:ring-4 focus:ring-purple-500/20 transition-all shadow-inner" />
-              <select value={newWeekSemester} onChange={e => setNewWeekSemester(e.target.value)} className="px-5 py-3.5 bg-white/80 border border-purple-100 rounded-full text-xs font-bold outline-none cursor-pointer focus:ring-4 focus:ring-purple-500/20 transition-all shadow-inner text-slate-700">
-                <option value="HK1">HK1</option><option value="HK2">HK2</option>
-              </select>
-              <select value={newWeekPeriod} onChange={e => setNewWeekPeriod(e.target.value)} className="px-5 py-3.5 bg-white/80 border border-purple-100 rounded-full text-xs font-bold outline-none cursor-pointer focus:ring-4 focus:ring-purple-500/20 transition-all shadow-inner text-slate-700">
-                <option value="GIỮA HỌC KỲ 1">GIỮA HỌC KỲ 1</option><option value="HỌC KỲ 1">HỌC KỲ 1</option><option value="GIỮA HỌC KỲ 2">GIỮA HỌC KỲ 2</option><option value="HỌC KỲ 2">HỌC KỲ 2</option>
-              </select>
-              <button type="submit" className="bg-gradient-to-r from-emerald-400 to-teal-500 hover:from-emerald-500 hover:to-teal-600 text-white font-extrabold px-6 py-3.5 rounded-full shadow-lg shadow-emerald-200 transition transform hover:-translate-y-1 cursor-pointer flex items-center justify-center">
-                <Plus className="h-4 w-4 mr-1.5"/>Tạo tuần
-              </button>
-            </form>
-            <div className="overflow-x-auto rounded-[2rem] border border-purple-100 bg-white/50 backdrop-blur-sm shadow-sm mt-6">
-              <table className="w-full text-left border-collapse">
-                <thead><tr className="bg-purple-100/50 text-purple-800 text-xs font-extrabold tracking-wide"><th className="p-4 sm:p-5 sm:pl-8">STT</th><th className="p-4 sm:p-5">Tên Tuần</th><th className="p-4 sm:p-5">Học Kỳ</th><th className="p-4 sm:p-5">Đợt</th><th className="p-4 sm:p-5 text-center sm:pr-8">Xóa</th></tr></thead>
-                <tbody className="divide-y divide-purple-50 text-xs font-medium text-slate-700">
-                  {weeksList.map((w, i) => (
-                    <tr key={w.id} className="hover:bg-white/80 transition-colors"><td className="p-4 sm:p-5 sm:pl-8 font-bold text-slate-500">{i+1}</td><td className="p-4 sm:p-5 font-extrabold text-indigo-600">{w.week_name}</td><td className="p-4 sm:p-5 font-bold">{w.semester}</td><td className="p-4 sm:p-5 font-semibold text-pink-600">{w.period}</td><td className="p-4 sm:p-5 text-center sm:pr-8"><button onClick={async () => { if(confirm('Xóa tuần?')){ await supabase.from('weeks').delete().eq('id', w.id); fetchAllData(); } }} className="text-rose-400 hover:text-white hover:bg-rose-500 p-2.5 rounded-full transition-all cursor-pointer shadow-sm"><Trash2 className="h-4 w-4 mx-auto" /></button></td></tr>
+            <div className="card-study p-4 sm:p-5 rounded-3xl flex flex-col lg:flex-row justify-between items-stretch lg:items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-black text-slate-700">Tuần:</span>
+                <select
+                  value={selectedWeek}
+                  onChange={(e) => {
+                    setSelectedWeek(e.target.value)
+                    setPendingScores({})
+                  }}
+                  className="px-4 py-2.5 bg-white border-2 border-purple-100 rounded-2xl font-extrabold text-purple-800 text-xs cursor-pointer outline-none focus:border-purple-400"
+                >
+                  {overview.weeks.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.week_name} ({w.period})
+                    </option>
                   ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-{currentTab === 'results' && (
-          <div className="space-y-6">
-            <div className="bg-white/70 backdrop-blur-xl p-4 sm:p-6 rounded-[2rem] shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-white flex flex-col md:flex-row justify-between items-center gap-4">
-              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 sm:space-x-4 w-full md:w-auto">
-                <span className="text-xs sm:text-sm font-extrabold text-slate-700 whitespace-nowrap">Chọn Tuần:</span>
-                <select value={selectedWeek} onChange={e => setSelectedWeek(e.target.value)} className="px-4 sm:px-5 py-2.5 sm:py-3 bg-white border border-purple-100 rounded-full font-bold text-purple-800 text-xs cursor-pointer outline-none flex-1 md:w-auto shadow-sm focus:ring-4 focus:ring-purple-500/20 transition-all">
-                  {weeksList.map(w => (<option key={w.id} value={w.id}>{w.week_name} ({w.period})</option>))}
                 </select>
-                <button onClick={() => fetchAllData()} className="bg-white hover:bg-indigo-50 text-indigo-600 font-extrabold px-4 sm:px-5 py-2.5 sm:py-3 rounded-full text-xs transition cursor-pointer flex items-center border border-indigo-100 shadow-sm hover:shadow-md whitespace-nowrap">
-                  <RefreshCw className={`h-3.5 w-3.5 sm:h-4 sm:w-4 mr-1.5 ${loading ? 'animate-spin' : ''}`} /> Đồng bộ
+                <button
+                  type="button"
+                  onClick={() => fetchAllData(true)}
+                  disabled={refreshing}
+                  className="btn-3d btn-3d-white text-indigo-600 font-extrabold px-3.5 py-2.5 rounded-2xl text-xs cursor-pointer flex items-center gap-1.5"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                  <span>Đồng bộ</span>
                 </button>
               </div>
-              {currentUser?.role === 'admin' && (
-                <button onClick={exportToExcel} className="w-full md:w-auto bg-gradient-to-r from-green-400 to-emerald-500 hover:from-green-500 hover:to-emerald-600 text-white font-extrabold px-7 py-3 rounded-full shadow-lg shadow-green-200 transition transform hover:-translate-y-1 cursor-pointer flex items-center justify-center text-xs">
-                  <FileSpreadsheet className="h-4 w-4 mr-1.5 inline" />Xuất Excel Báo Cáo
+
+              <div className="flex flex-wrap items-center gap-2">
+                {pendingCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleSavePendingScores}
+                    disabled={savingScores}
+                    className="btn-3d btn-3d-purple text-white font-black px-5 py-2.5 rounded-2xl text-xs cursor-pointer flex items-center gap-1.5"
+                  >
+                    <CheckCircle2 className="h-4 w-4" />
+                    <span>
+                      {savingScores ? 'Đang lưu...' : `Lưu ${pendingCount} thay đổi điểm`}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={exportWeekToExcel}
+                  className="btn-3d btn-3d-emerald text-white font-black px-5 py-2.5 rounded-2xl text-xs cursor-pointer flex items-center gap-1.5"
+                >
+                  <FileSpreadsheet className="h-4 w-4" />
+                  <span>Xuất Excel (.xlsx)</span>
                 </button>
-              )}
+              </div>
             </div>
-            
-            <div className="bg-white/70 backdrop-blur-xl p-4 sm:p-8 rounded-[2rem] sm:rounded-[2.5rem] shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-white">
-              <h3 className="text-lg sm:text-xl font-extrabold text-slate-800 mb-4 sm:mb-6 tracking-tight">Thư viện ảnh minh chứng</h3>
-              {teamImages.length > 0 ? (
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-6">
-                  {teamImages.map((img) => (
-                    <div key={img.id || Math.random()} className="bg-white/80 p-2.5 sm:p-3 rounded-[1.5rem] border border-purple-50 shadow-sm hover:shadow-xl hover:-translate-y-1 transition-all duration-300 flex flex-col items-center group">
-                      <div className="w-full h-32 sm:h-36 mb-3 sm:mb-4 overflow-hidden rounded-2xl border border-gray-100 bg-white relative">
-                         <img src={img.image_url} alt="Minh chứng" className="w-full h-full object-cover cursor-pointer group-hover:scale-110 transition duration-500" onClick={() => { setZoom(1); setRotation(0); setPreviewImage(img.image_url); }} />
-                         <div className="absolute inset-0 bg-black/0 group-hover:bg-black/10 transition-colors pointer-events-none" />
+
+            {/* Thư viện ảnh minh chứng */}
+            <div className="card-study p-4 sm:p-6 rounded-[2rem]">
+              <h2 className="text-base sm:text-lg font-black text-slate-800 mb-4 flex items-center gap-2">
+                <Sparkles className="h-5 w-5 text-pink-500" />
+                <span>Thư viện ảnh minh chứng ({currentWeekImages.length})</span>
+              </h2>
+              {loading ? (
+                <GallerySkeleton />
+              ) : currentWeekImages.length > 0 ? (
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-5">
+                  {currentWeekImages.map((img) => (
+                    <div
+                      key={img.id}
+                      className="bg-white p-2.5 rounded-3xl border-2 border-purple-100 shadow-sm hover:shadow-lg transition flex flex-col items-center group"
+                    >
+                      <div className="w-full h-32 sm:h-36 mb-2.5 overflow-hidden rounded-2xl border border-purple-50">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={img.image_url}
+                          alt={`Tổ ${img.team_number}`}
+                          loading="lazy"
+                          className="w-full h-full object-cover cursor-pointer group-hover:scale-105 transition duration-300"
+                          onClick={() => setPreviewImage(img.image_url)}
+                        />
                       </div>
-                      <span className="text-xs font-extrabold text-purple-800 mb-2.5 sm:mb-3 bg-purple-50 px-3 sm:px-4 py-1 sm:py-1.5 rounded-full">
-                        Nguồn: Tổ {img.team_number || img.target_team || '?'}
+                      <span className="text-xs font-black text-purple-800 mb-2 bg-purple-50 px-3 py-1 rounded-full">
+                        Tổ {img.team_number || '?'}
                       </span>
-                      <div className="flex w-full space-x-2">
-                        <button onClick={() => { setZoom(1); setRotation(0); setPreviewImage(img.image_url); }} className="flex-1 bg-indigo-50 hover:bg-indigo-500 hover:text-white text-indigo-600 font-bold py-2 sm:py-2.5 rounded-xl text-xs transition-all cursor-pointer">Xem</button>
-                        {currentUser?.role !== 'hoc_sinh' && (
-                          <button onClick={() => handleDeleteTeamImage(img.id)} className="flex-1 bg-rose-50 hover:bg-rose-500 hover:text-white text-rose-500 font-bold py-2 sm:py-2.5 rounded-xl text-xs transition-all cursor-pointer">Xóa</button>
-                        )}
+                      <div className="flex w-full gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setPreviewImage(img.image_url)}
+                          className="btn-3d btn-3d-white flex-1 text-indigo-600 font-extrabold py-1.5 rounded-xl text-xs cursor-pointer"
+                        >
+                          Xem
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteTeamImage(img.id)}
+                          className="btn-3d btn-3d-white flex-1 text-rose-500 font-extrabold py-1.5 rounded-xl text-xs cursor-pointer"
+                        >
+                          Xóa
+                        </button>
                       </div>
                     </div>
                   ))}
                 </div>
               ) : (
-                <div className="text-center py-10 sm:py-14 bg-white/50 rounded-[2rem] border-2 border-dashed border-purple-100">
-                  <p className="text-xs sm:text-sm font-bold text-slate-400">Chưa có ảnh minh chứng nào trong tuần này.</p>
+                <div className="text-center py-8 bg-purple-50/40 rounded-3xl border-2 border-dashed border-purple-200">
+                  <p className="text-xs sm:text-sm font-bold text-slate-400">
+                    Chưa có ảnh minh chứng nào trong tuần này.
+                  </p>
                 </div>
               )}
             </div>
 
-            <div className="overflow-hidden rounded-2xl sm:rounded-[2rem] border border-purple-200 bg-white/85 backdrop-blur-xl shadow-[0_8px_30px_rgb(0,0,0,0.04)]">
-              <table className="w-full table-fixed text-left border-collapse">
-                <thead>
-                  <tr className="bg-gradient-to-r from-purple-100 to-pink-100 text-purple-900 text-[11px] sm:text-xs font-extrabold tracking-tight">
-                    <th className="w-[10%] sm:w-16 py-3 sm:py-4 px-1 sm:px-3 text-center border border-purple-200">STT</th>
-                    <th className="w-[38%] sm:w-auto py-3 sm:py-4 px-2 sm:px-4 border border-purple-200">Họ tên</th>
-                    <th className="w-[14%] sm:w-24 py-3 sm:py-4 px-1 sm:px-3 text-center border border-purple-200">Tổ</th>
-                    <th className="w-[20%] sm:w-32 py-3 sm:py-4 px-1 sm:px-3 text-center border border-purple-200 leading-tight">Tổng điểm</th>
-                    <th className="w-[18%] sm:w-28 py-3 sm:py-4 px-1 sm:px-3 text-center border border-purple-200 leading-tight">Xếp loại</th>
-                  </tr>
-                </thead>
-                <tbody className="text-[11px] sm:text-xs font-medium text-slate-700">
-                  {studentsList.map((st, i) => {
-                    const sc = scoresList.find(s => s.student_id === st.id && s.week_id === selectedWeek) || { score: 100, evaluation: 'T' }
-                    return (
-                      <tr key={st.id} className="hover:bg-purple-50/40 transition-colors">
-                        <td className="py-2.5 sm:py-3.5 px-1 sm:px-3 text-center font-bold text-slate-500 border border-purple-200">{i+1}</td>
-                        <td className="py-2.5 sm:py-3.5 px-2 sm:px-4 font-extrabold text-slate-800 border border-purple-200 break-words leading-snug">{st.full_name}</td>
-                        <td className="py-2.5 sm:py-3.5 px-1 sm:px-3 text-center font-bold text-pink-600 border border-purple-200 whitespace-nowrap">Tổ {st.team_number}</td>
-                        <td className="py-2.5 sm:py-3.5 px-1 sm:px-3 text-center border border-purple-200">
-                          <input type="number" disabled={currentUser?.role === 'hoc_sinh'} value={sc.score} onChange={e => handleScoreUpdate(st.id, parseFloat(e.target.value) || 0)} className="w-12 sm:w-20 px-1 sm:px-3 py-1.5 bg-white border border-purple-200 rounded-lg sm:rounded-full font-bold text-center text-indigo-700 text-xs sm:text-sm outline-none focus:ring-2 focus:ring-purple-500/20 disabled:bg-slate-50 disabled:text-slate-700 disabled:border-slate-200 transition-all shadow-inner cursor-pointer disabled:cursor-not-allowed" />
+            {/* Lọc tìm kiếm & Bảng điểm có sửa nhanh */}
+            <div className="card-study p-4 sm:p-5 rounded-[2rem] space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="relative flex-1 min-w-[200px] max-w-xs">
+                  <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="search"
+                    autoComplete="off"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Tìm tên học sinh..."
+                    className="w-full pl-8 pr-3 py-2 bg-white border-2 border-purple-100 rounded-2xl text-xs font-bold outline-none focus:border-purple-400"
+                  />
+                </div>
+                <div className="flex items-center gap-1">
+                  {[0, 1, 2, 3, 4].map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => setTeamFilter(t)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-black cursor-pointer ${
+                        teamFilter === t
+                          ? 'bg-purple-600 text-white'
+                          : 'bg-purple-50 text-purple-700 hover:bg-purple-100'
+                      }`}
+                    >
+                      {t === 0 ? 'Tất cả' : `Tổ ${t}`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {loading ? (
+                <TableSkeleton rows={8} />
+              ) : (
+                <div className="overflow-hidden rounded-3xl border-2 border-purple-200 bg-white">
+                  <table className="w-full table-fixed text-left border-collapse">
+                    <thead>
+                      <tr className="bg-gradient-to-r from-purple-100 to-pink-100 text-purple-900 text-[11px] sm:text-xs font-black">
+                        <th className="w-[10%] sm:w-14 py-3 px-1 text-center border-b-2 border-purple-200">STT</th>
+                        <th className="w-[38%] sm:w-auto py-3 px-2 sm:px-4 border-b-2 border-purple-200">Họ tên</th>
+                        <th className="w-[14%] sm:w-24 py-3 px-1 text-center border-b-2 border-purple-200">Tổ</th>
+                        <th className="w-[20%] sm:w-32 py-3 px-1 text-center border-b-2 border-purple-200">Điểm</th>
+                        <th className="w-[18%] sm:w-28 py-3 px-1 text-center border-b-2 border-purple-200">Xếp loại</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-purple-100 text-xs font-bold text-slate-700">
+                      {filteredStudents.map((st, i) => {
+                        const baseScore = weekScoreMap.get(st.id)?.score ?? 100
+                        const isEdited = st.id in pendingScores
+                        const displayScore = isEdited ? pendingScores[st.id] : baseScore
+                        const ev = calculateEvaluation(displayScore)
+                        return (
+                          <tr
+                            key={st.id}
+                            className={`transition-colors ${
+                              isEdited ? 'bg-amber-50/70' : 'hover:bg-purple-50/40'
+                            }`}
+                          >
+                            <td className="py-2.5 px-1 text-center text-slate-400">{i + 1}</td>
+                            <td className="py-2.5 px-2 sm:px-4 font-extrabold text-slate-800 break-words">
+                              {st.full_name}
+                            </td>
+                            <td className="py-2.5 px-1 text-center text-pink-600">
+                              Tổ {st.team_number}
+                            </td>
+                            <td className="py-2.5 px-1 text-center">
+                              <input
+                                type="number"
+                                autoComplete="off"
+                                name={`admin_score_${st.id}`}
+                                value={displayScore}
+                                onChange={(e) => handleLocalScoreEdit(st.id, e.target.value)}
+                                className={`w-16 sm:w-20 px-2 py-1.5 bg-white border-2 rounded-xl font-black text-center text-indigo-700 text-xs sm:text-sm outline-none focus:border-purple-500 ${
+                                  isEdited ? 'border-amber-400' : 'border-purple-200'
+                                }`}
+                              />
+                            </td>
+                            <td className="py-2.5 px-1 text-center">
+                              <span
+                                className={`inline-block px-3 py-1 rounded-full text-xs font-black ${getEvaluationBadgeClass(
+                                  ev
+                                )}`}
+                              >
+                                {ev}
+                              </span>
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB: THỐNG KÊ ĐỢT */}
+        {currentTab === 'periods' && !errorMsg && (
+          <div className="card-study p-4 sm:p-6 rounded-[2rem] space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs sm:text-sm font-black text-slate-700">Chọn Đợt:</span>
+                <select
+                  value={selectedPeriod}
+                  onChange={(e) => setSelectedPeriod(e.target.value)}
+                  className="px-4 py-2.5 bg-white border-2 border-purple-100 rounded-2xl font-extrabold text-purple-800 text-xs outline-none cursor-pointer focus:border-purple-400"
+                >
+                  {PERIOD_OPTIONS.map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button
+                type="button"
+                onClick={exportPeriodToExcel}
+                className="btn-3d btn-3d-emerald text-white font-black px-5 py-2.5 rounded-2xl text-xs cursor-pointer flex items-center gap-1.5"
+              >
+                <FileSpreadsheet className="h-4 w-4" />
+                <span>Xuất Excel Đợt (.xlsx)</span>
+              </button>
+            </div>
+
+            {loading ? (
+              <TableSkeleton rows={8} />
+            ) : (
+              <div className="overflow-hidden rounded-3xl border-2 border-purple-200 bg-white">
+                <table className="w-full table-fixed text-left border-collapse">
+                  <thead>
+                    <tr className="bg-gradient-to-r from-purple-100 to-pink-100 text-purple-900 text-[11px] sm:text-xs font-black">
+                      <th className="w-[10%] sm:w-14 py-3 px-1 text-center border-b-2 border-purple-200">STT</th>
+                      <th className="w-[40%] sm:w-auto py-3 px-2 sm:px-4 border-b-2 border-purple-200">Họ tên</th>
+                      <th className="w-[14%] sm:w-24 py-3 px-1 text-center border-b-2 border-purple-200">Tổ</th>
+                      <th className="w-[18%] sm:w-28 py-3 px-1 text-center border-b-2 border-purple-200">Điểm TB</th>
+                      <th className="w-[18%] sm:w-28 py-3 px-1 text-center border-b-2 border-purple-200">Xếp loại</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-purple-100 text-xs font-bold text-slate-700">
+                    {periodSummaryRows.map((r, i) => (
+                      <tr key={r.student.id} className="hover:bg-purple-50/40">
+                        <td className="py-2.5 px-1 text-center text-slate-400">{i + 1}</td>
+                        <td className="py-2.5 px-2 sm:px-4 font-extrabold text-slate-800 break-words">
+                          {r.student.full_name}
                         </td>
-                        <td className="py-2.5 sm:py-3.5 px-1 sm:px-3 text-center font-extrabold border border-purple-200">
-                          <span className={`inline-block px-2 sm:px-3.5 py-1 rounded-full text-[11px] sm:text-xs shadow-sm ${sc.evaluation === 'T' ? 'bg-emerald-100 text-emerald-700' : sc.evaluation === 'K' ? 'bg-sky-100 text-sky-700' : sc.evaluation === 'TB' ? 'bg-amber-100 text-amber-700' : 'bg-rose-100 text-rose-700'}`}>{sc.evaluation}</span>
+                        <td className="py-2.5 px-1 text-center text-pink-600">
+                          Tổ {r.student.team_number}
+                        </td>
+                        <td className="py-2.5 px-1 text-center font-black text-indigo-700 text-sm">
+                          {r.avgScore}
+                        </td>
+                        <td className="py-2.5 px-1 text-center">
+                          <span
+                            className={`inline-block px-3 py-1 rounded-full text-xs font-black ${getEvaluationBadgeClass(
+                              r.evaluation
+                            )}`}
+                          >
+                            {r.evaluation}
+                          </span>
                         </td>
                       </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
-            </div>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
 
-        {currentTab === 'periods' && (
-          <div className="bg-white/70 backdrop-blur-xl p-3 sm:p-8 rounded-[2rem] sm:rounded-[2.5rem] shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-white space-y-4 sm:space-y-6">
-            <div className="flex flex-wrap items-center gap-2 sm:space-x-4 w-full md:w-auto pb-2 sm:pb-4 px-1">
-              <span className="text-xs sm:text-sm font-extrabold text-slate-700">Chọn Đợt Thống Kê:</span>
-              <select value={selectedPeriod} onChange={e => setSelectedPeriod(e.target.value)} className="px-4 sm:px-5 py-2.5 sm:py-3 bg-white border border-purple-100 rounded-full font-bold text-purple-800 text-xs outline-none cursor-pointer shadow-sm focus:ring-4 focus:ring-purple-500/20 transition-all">
-                <option value="GIỮA HỌC KỲ 1">GIỮA HỌC KỲ 1</option><option value="HỌC KỲ 1">HỌC KỲ 1</option><option value="GIỮA HỌC KỲ 2">GIỮA HỌC KỲ 2</option><option value="HỌC KỲ 2">HỌC KỲ 2</option><option value="CẢ NĂM">CẢ NĂM</option>
-              </select>
-            </div>
-            <div className="overflow-hidden rounded-2xl sm:rounded-[2rem] border border-purple-200 bg-white/85 backdrop-blur-sm shadow-sm">
-              <table className="w-full table-fixed text-left border-collapse">
-                <thead>
-                  <tr className="bg-gradient-to-r from-purple-100 to-pink-100 text-purple-900 text-[11px] sm:text-xs font-extrabold tracking-tight">
-                    <th className="w-[10%] sm:w-16 py-3 sm:py-4 px-1 sm:px-3 text-center border border-purple-200">STT</th>
-                    <th className="w-[40%] sm:w-auto py-3 sm:py-4 px-2 sm:px-4 border border-purple-200">Họ tên</th>
-                    <th className="w-[14%] sm:w-24 py-3 sm:py-4 px-1 sm:px-3 text-center border border-purple-200">Tổ</th>
-                    <th className="hidden py-3 sm:py-4 px-3 border border-purple-200">Chi tiết điểm</th>
-                    <th className="w-[18%] sm:w-28 py-3 sm:py-4 px-1 sm:px-3 text-center border border-purple-200 leading-tight">Điểm TB</th>
-                    <th className="w-[18%] sm:w-28 py-3 sm:py-4 px-1 sm:px-3 text-center border border-purple-200 leading-tight">Xếp loại</th>
-                  </tr>
-                </thead>
-                <tbody className="text-[11px] sm:text-xs font-medium text-slate-700">
-                  {studentsList.map((st, i) => {
-                    const filteredWeeks = weeksList.filter(w => {
-                      const pUp = (w.period || '').toUpperCase(); const nUp = (w.week_name || '').toUpperCase();
-                      if (selectedPeriod === 'GIỮA HỌC KỲ 1') return pUp.includes('GIỮA HỌC KỲ 1') || nUp.includes('GIỮA HỌC KỲ 1');
-                      if (selectedPeriod === 'HỌC KỲ 1') return w.semester === 'HK1' || pUp.includes('HỌC KỲ 1') || nUp.includes('HỌC KỲ 1');
-                      if (selectedPeriod === 'GIỮA HỌC KỲ 2') return pUp.includes('GIỮA HỌC KỲ 2') || nUp.includes('GIỮA HỌC KỲ 2');
-                      if (selectedPeriod === 'HỌC KỲ 2') return w.semester === 'HK2' || pUp.includes('HỌC KỲ 2') || nUp.includes('HỌC KỲ 2');
-                      if (selectedPeriod === 'CẢ NĂM') return true;
-                      return false;
-                    });
-                    const weekIds = filteredWeeks.map(w => w.id)
-                    const studentScoresInPeriod = weeksList.map(w => {
-                      if (!weekIds.includes(w.id)) return null;
-                      const found = scoresList.find(s => s.student_id === st.id && s.week_id === w.id);
-                      return { weekName: w.week_name, score: found ? found.score : 100 };
-                    }).filter(Boolean) as { weekName: string; score: number }[];
-
-                    const avgScore = studentScoresInPeriod.length > 0 ? Math.round(studentScoresInPeriod.reduce((acc, curr) => acc + curr.score, 0) / studentScoresInPeriod.length) : 100
-                    const evalPeriod = getEvaluation(avgScore)
-                    const badgeCls = evalPeriod === 'T' ? 'bg-emerald-100 text-emerald-700' : evalPeriod === 'K' ? 'bg-sky-100 text-sky-700' : evalPeriod === 'TB' ? 'bg-amber-100 text-amber-700' : 'bg-rose-100 text-rose-700'
-
-                    return (
-                      <tr key={st.id} className="hover:bg-purple-50/40 transition-colors">
-                        <td className="py-2.5 sm:py-3.5 px-1 sm:px-3 text-center font-bold text-slate-500 border border-purple-200">{i+1}</td>
-                        <td className="py-2.5 sm:py-3.5 px-2 sm:px-4 font-extrabold text-slate-800 border border-purple-200 break-words leading-snug">{st.full_name}</td>
-                        <td className="py-2.5 sm:py-3.5 px-1 sm:px-3 text-center font-bold text-pink-600 border border-purple-200 whitespace-nowrap">Tổ {st.team_number}</td>
-                        <td className="hidden py-3 px-4 text-slate-500 text-[11px] leading-relaxed border border-purple-200">{studentScoresInPeriod.map(item => `${item.weekName}: ${item.score}đ`).join(' | ')}</td>
-                        <td className="py-2.5 sm:py-3.5 px-1 sm:px-3 text-center font-extrabold text-indigo-700 text-xs sm:text-sm border border-purple-200">{avgScore}</td>
-                        <td className="py-2.5 sm:py-3.5 px-1 sm:px-3 text-center font-extrabold border border-purple-200"><span className={`inline-block px-2 sm:px-3.5 py-1 rounded-full text-[11px] sm:text-xs shadow-sm ${badgeCls}`}>{evalPeriod}</span></td>
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-
-        {currentTab === 'saodo' && (
-          <div className="bg-white/70 backdrop-blur-xl p-8 sm:p-14 rounded-[3rem] shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-white text-center space-y-8 max-w-2xl mx-auto mt-10">
-            <div className="bg-gradient-to-tr from-cyan-400 to-blue-400 text-white p-5 rounded-[2rem] w-fit mx-auto shadow-lg shadow-cyan-200 transform rotate-3"><ExternalLink className="h-12 w-12" /></div>
-            <h3 className="text-3xl font-black text-slate-800 tracking-tight">Hệ Thống Tra Cứu</h3>
-            <p className="text-sm font-medium text-slate-500 pb-2">Truy cập hệ thống tổng hợp vi phạm nề nếp của trường.</p>
-            <a href="https://thiduanamhoc2627.netlify.app/" target="_blank" rel="noopener noreferrer" className="inline-flex items-center space-x-2 bg-gradient-to-r from-blue-500 to-cyan-500 hover:from-blue-600 hover:to-cyan-600 text-white font-extrabold px-10 py-4 rounded-full shadow-xl shadow-cyan-200 transition transform hover:-translate-y-1 text-sm"><span>Mở trang tra cứu</span><ExternalLink className="h-4 w-4" /></a>
-          </div>
-        )}
-
-        {currentTab === 'teachers' && (
-          <div className="bg-white/70 backdrop-blur-xl p-5 sm:p-8 rounded-[2.5rem] shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-white space-y-6">
-            <h3 className="text-xl font-extrabold text-slate-800 tracking-tight">Sổ Kỷ Luật Giáo Viên Bộ Môn</h3>
-            <div className="space-y-4">
-              {disciplinaryList.map(d => (
-                <div key={d.id} className="p-5 sm:p-6 bg-white/80 border border-purple-50 rounded-[2rem] flex flex-col md:flex-row justify-between items-start md:items-center gap-5 hover:shadow-lg hover:-translate-y-0.5 transition-all duration-300 group">
-                  <div className="space-y-2">
-                    <p className="text-sm font-bold text-slate-800 leading-relaxed">{d.content}</p>
-                    <p className="text-[11px] text-slate-500 font-medium">Giáo viên ghi nhận: <b className="text-indigo-600 px-2 py-0.5 bg-indigo-50 rounded-full">{d.teacher_name || 'Không rõ'}</b></p>
+        {/* TAB: SỔ KỶ LUẬT GVBM */}
+        {currentTab === 'teachers' && !errorMsg && (
+          <div className="card-study p-5 sm:p-7 rounded-[2rem] space-y-4">
+            <h2 className="text-base sm:text-lg font-black text-slate-800">
+              Sổ Kỷ Luật Giáo Viên Bộ Môn ({overview.disciplinary.length})
+            </h2>
+            <div className="space-y-3">
+              {overview.disciplinary.map((d) => (
+                <div
+                  key={d.id}
+                  className="p-4 sm:p-5 bg-white border-2 border-purple-100 rounded-3xl flex flex-col md:flex-row justify-between items-start md:items-center gap-4"
+                >
+                  <div className="space-y-1">
+                    <p className="text-sm font-extrabold text-slate-800">{d.content}</p>
+                    <p className="text-xs text-slate-500 font-bold">
+                      GVBM:{' '}
+                      <span className="text-indigo-700 px-2 py-0.5 bg-indigo-50 rounded-full">
+                        {d.teacher_name || 'Không rõ'}
+                      </span>
+                    </p>
                   </div>
-                  <div className="flex items-center space-x-3 w-full md:w-auto justify-end">
+                  <div className="flex items-center gap-2 shrink-0">
                     {d.image_url && (
-                      <button onClick={() => { setZoom(1); setRotation(0); setPreviewImage(d.image_url); }} className="text-pink-600 text-xs bg-pink-50 hover:bg-pink-500 hover:text-white px-5 py-3 rounded-full font-bold cursor-pointer transition-all flex items-center shadow-sm"><ImageIcon className="h-4 w-4 mr-2"/>Xem ảnh minh chứng</button>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewImage(d.image_url || null)}
+                        className="btn-3d btn-3d-white text-pink-600 text-xs px-4 py-2 rounded-2xl font-extrabold cursor-pointer flex items-center gap-1.5"
+                      >
+                        <ImageIcon className="h-4 w-4" />
+                        <span>Xem ảnh</span>
+                      </button>
                     )}
-                    {currentUser?.role !== 'hoc_sinh' && (
-                      <button onClick={() => handleDeleteDisciplinary(d.id)} className="bg-rose-50 hover:bg-rose-500 hover:text-white text-rose-500 p-3 rounded-full cursor-pointer transition-all shadow-sm"><Trash2 className="h-4 w-4" /></button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteDisciplinary(d.id)}
+                      className="btn-3d btn-3d-white text-rose-500 p-2.5 rounded-2xl cursor-pointer"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
                   </div>
                 </div>
               ))}
-              {disciplinaryList.length === 0 && (
-                <div className="text-center py-14 border-2 border-dashed border-purple-100 rounded-[2rem] bg-white/50">
+              {overview.disciplinary.length === 0 && (
+                <div className="text-center py-10 border-2 border-dashed border-purple-200 rounded-3xl bg-purple-50/40">
                   <p className="text-sm font-bold text-slate-400">Chưa có bản ghi kỷ luật nào.</p>
                 </div>
               )}
@@ -571,31 +1106,360 @@ export default function AdminDashboard() {
           </div>
         )}
 
-        {currentTab === 'settings' && currentUser?.role === 'admin' && (
-          <div className="bg-white/70 backdrop-blur-xl p-6 sm:p-10 rounded-[2.5rem] shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-white space-y-6 max-w-xl mx-auto mt-10">
-            <h3 className="text-xl font-black text-rose-500 flex items-center tracking-tight"><ShieldAlert className="h-6 w-6 mr-2.5"/>Làm mới Hệ thống</h3>
-            <p className="text-xs font-medium text-slate-500 leading-relaxed">Hành động này sẽ xóa sạch toàn bộ điểm số, ảnh minh chứng và sổ kỷ luật hiện tại. Vui lòng nhập mật khẩu Admin để xác nhận thiết lập lại.</p>
-            <input type="password" placeholder="Nhập mật khẩu Admin..." value={resetPasswordInput} onChange={e => setResetPasswordInput(e.target.value)} className="w-full px-5 py-4 bg-white/80 border border-rose-100 rounded-full text-xs font-bold outline-none focus:border-rose-400 focus:ring-4 focus:ring-rose-500/20 transition-all shadow-inner" />
-            <button onClick={handleResetSystem} className="w-full bg-gradient-to-r from-rose-500 to-red-500 hover:from-rose-600 hover:to-red-600 text-white font-extrabold py-4 rounded-full shadow-lg shadow-rose-200 transition transform hover:-translate-y-1 cursor-pointer flex items-center justify-center text-sm">
-              <Trash2 className="h-4 w-4 mr-2"/>Xác Nhận Xóa Dữ Liệu
-            </button>
+        {/* TAB: QUẢN LÝ HỌC SINH (CHẶN AUTOFILL ADMIN) */}
+        {currentTab === 'students' && !errorMsg && (
+          <div className="card-study p-5 sm:p-7 rounded-[2rem] space-y-5">
+            <h2 className="text-base sm:text-lg font-black text-slate-800">
+              Quản lý Học sinh lớp {TEN_LOP_CO_DINH} ({overview.students.length} HS)
+            </h2>
+
+            <form
+              onSubmit={handleAddStudent}
+              autoComplete="off"
+              className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center"
+            >
+              <input
+                type="text"
+                name="student_full_name_manual"
+                autoComplete="off"
+                placeholder="Nhập Họ Tên học sinh..."
+                value={newStudentName}
+                onChange={(e) => setNewStudentName(e.target.value)}
+                required
+                className="md:col-span-5 px-4 py-3 bg-white border-2 border-purple-100 rounded-2xl text-xs sm:text-sm font-bold outline-none focus:border-purple-400"
+              />
+              <select
+                value={newStudentTeam}
+                onChange={(e) => setNewStudentTeam(parseInt(e.target.value, 10))}
+                className="md:col-span-2 px-4 py-3 bg-white border-2 border-purple-100 rounded-2xl text-xs sm:text-sm font-bold outline-none cursor-pointer"
+              >
+                <option value={1}>Tổ 1</option>
+                <option value={2}>Tổ 2</option>
+                <option value={3}>Tổ 3</option>
+                <option value={4}>Tổ 4</option>
+              </select>
+              <div className="md:col-span-5 flex gap-2">
+                <button
+                  type="submit"
+                  className="btn-3d btn-3d-purple flex-1 text-white font-black px-3 py-3 rounded-2xl cursor-pointer flex items-center justify-center gap-1 text-xs"
+                >
+                  <Plus className="h-4 w-4" />
+                  <span>Thêm</span>
+                </button>
+                <label className="btn-3d btn-3d-emerald flex-1 text-white font-black px-3 py-3 rounded-2xl cursor-pointer flex items-center justify-center gap-1 text-xs">
+                  <Upload className="h-4 w-4" />
+                  <span>Excel</span>
+                  <input
+                    type="file"
+                    accept=".xlsx,.xls"
+                    onChange={handleExcelImport}
+                    className="hidden"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={handleDeleteAllStudents}
+                  className="btn-3d btn-3d-rose flex-1 text-white font-black px-3 py-3 rounded-2xl cursor-pointer flex items-center justify-center gap-1 text-xs"
+                >
+                  <AlertOctagon className="h-4 w-4" />
+                  <span>Xóa hết</span>
+                </button>
+              </div>
+            </form>
+
+            <div className="overflow-x-auto rounded-3xl border-2 border-purple-200 bg-white">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-purple-100/80 text-purple-900 text-xs font-black">
+                    <th className="p-3.5 text-center w-16">STT</th>
+                    <th className="p-3.5">Họ và Tên</th>
+                    <th className="p-3.5 w-24">Tổ</th>
+                    <th className="p-3.5 text-center w-20">Xóa</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-purple-100 text-xs font-bold text-slate-700">
+                  {overview.students.map((st, i) => (
+                    <tr key={st.id} className="hover:bg-purple-50/40">
+                      <td className="p-3.5 text-center text-slate-400">{i + 1}</td>
+                      <td className="p-3.5 font-extrabold text-slate-800">{st.full_name}</td>
+                      <td className="p-3.5 text-pink-600">Tổ {st.team_number}</td>
+                      <td className="p-3.5 text-center">
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteStudent(st.id, st.full_name)}
+                          className="text-rose-500 hover:bg-rose-500 hover:text-white p-2 rounded-xl transition cursor-pointer"
+                        >
+                          <Trash2 className="h-4 w-4 mx-auto" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                  {overview.students.length === 0 && (
+                    <tr>
+                      <td colSpan={4} className="p-8 text-center text-slate-400 font-bold">
+                        Chưa có học sinh nào. Hãy nhập file Excel hoặc thêm thủ công.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* TAB: TUẦN HỌC */}
+        {currentTab === 'weeks' && !errorMsg && (
+          <div className="card-study p-5 sm:p-7 rounded-[2rem] space-y-5">
+            <h2 className="text-base sm:text-lg font-black text-slate-800">
+              Quản lý Tuần & Đợt Đánh Giá
+            </h2>
+            <form
+              onSubmit={handleAddWeek}
+              autoComplete="off"
+              className="grid grid-cols-1 md:grid-cols-4 gap-3"
+            >
+              <input
+                type="text"
+                name="week_label_input"
+                autoComplete="off"
+                placeholder="VD: Tuần 1 - 07/09"
+                value={newWeekName}
+                onChange={(e) => setNewWeekName(e.target.value)}
+                required
+                className="px-4 py-3 bg-white border-2 border-purple-100 rounded-2xl text-xs sm:text-sm font-bold outline-none focus:border-purple-400"
+              />
+              <select
+                value={newWeekSemester}
+                onChange={(e) => setNewWeekSemester(e.target.value)}
+                className="px-4 py-3 bg-white border-2 border-purple-100 rounded-2xl text-xs sm:text-sm font-bold outline-none cursor-pointer"
+              >
+                <option value="HK1">HK1</option>
+                <option value="HK2">HK2</option>
+              </select>
+              <select
+                value={newWeekPeriod}
+                onChange={(e) => setNewWeekPeriod(e.target.value)}
+                className="px-4 py-3 bg-white border-2 border-purple-100 rounded-2xl text-xs sm:text-sm font-bold outline-none cursor-pointer"
+              >
+                {WEEK_PERIOD_OPTIONS.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="submit"
+                className="btn-3d btn-3d-emerald text-white font-black px-5 py-3 rounded-2xl cursor-pointer flex items-center justify-center gap-1.5 text-xs sm:text-sm"
+              >
+                <Plus className="h-4 w-4" />
+                <span>Tạo tuần</span>
+              </button>
+            </form>
+
+            <div className="overflow-x-auto rounded-3xl border-2 border-purple-200 bg-white">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-purple-100/80 text-purple-900 text-xs font-black">
+                    <th className="p-3.5 text-center w-16">STT</th>
+                    <th className="p-3.5">Tên Tuần</th>
+                    <th className="p-3.5">Học Kỳ</th>
+                    <th className="p-3.5">Đợt</th>
+                    <th className="p-3.5 text-center w-20">Xóa</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-purple-100 text-xs font-bold text-slate-700">
+                  {overview.weeks.map((w, i) => (
+                    <tr key={w.id} className="hover:bg-purple-50/40">
+                      <td className="p-3.5 text-center text-slate-400">{i + 1}</td>
+                      <td className="p-3.5 font-extrabold text-indigo-700">{w.week_name}</td>
+                      <td className="p-3.5">{w.semester}</td>
+                      <td className="p-3.5 text-pink-600">{w.period}</td>
+                      <td className="p-3.5 text-center">
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteWeek(w.id, w.week_name)}
+                          className="text-rose-500 hover:bg-rose-500 hover:text-white p-2 rounded-xl transition cursor-pointer"
+                        >
+                          <Trash2 className="h-4 w-4 mx-auto" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* TAB: QUẢN LÝ TÀI KHOẢN (CHẶN AUTOFILL & BĂM SCRYPT SERVER) */}
+        {currentTab === 'accounts' && !errorMsg && (
+          <div className="card-study p-5 sm:p-7 rounded-[2rem] space-y-5">
+            <h2 className="text-base sm:text-lg font-black text-slate-800">
+              Cấp Tài Khoản Mới (Mật khẩu băm scrypt bảo mật trên Server)
+            </h2>
+            <form
+              onSubmit={handleAddUser}
+              autoComplete="off"
+              className="grid grid-cols-1 md:grid-cols-5 gap-3"
+            >
+              <input
+                type="text"
+                name="new_account_code"
+                autoComplete="off"
+                placeholder="Mã TK (VD: TT1, HS01)"
+                value={newUsername}
+                onChange={(e) => setNewUsername(e.target.value)}
+                required
+                className="px-4 py-3 bg-white border-2 border-purple-100 rounded-2xl text-xs font-extrabold uppercase outline-none focus:border-purple-400"
+              />
+              <input
+                type="password"
+                name="new_account_secret"
+                autoComplete="new-password"
+                placeholder="Mật khẩu mới..."
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                required
+                className="px-4 py-3 bg-white border-2 border-purple-100 rounded-2xl text-xs font-bold outline-none focus:border-purple-400"
+              />
+              <input
+                type="text"
+                name="new_account_fullname"
+                autoComplete="off"
+                placeholder="Họ và tên"
+                value={newFullName}
+                onChange={(e) => setNewFullName(e.target.value)}
+                required
+                className="px-4 py-3 bg-white border-2 border-purple-100 rounded-2xl text-xs font-bold outline-none focus:border-purple-400"
+              />
+              <select
+                value={newRole}
+                onChange={(e) => setNewRole(e.target.value)}
+                className="px-4 py-3 bg-white border-2 border-purple-100 rounded-2xl text-xs font-bold outline-none cursor-pointer"
+              >
+                <option value="hoc_sinh">Học sinh (Chỉ xem)</option>
+                <option value="to_truong_1">Tổ trưởng 1</option>
+                <option value="to_truong_2">Tổ trưởng 2</option>
+                <option value="to_truong_3">Tổ trưởng 3</option>
+                <option value="to_truong_4">Tổ trưởng 4</option>
+                <option value="pho_ky_luat">Phó kỷ luật</option>
+              </select>
+              <button
+                type="submit"
+                className="btn-3d btn-3d-purple text-white font-black px-5 py-3 rounded-2xl cursor-pointer flex items-center justify-center gap-1.5 text-xs"
+              >
+                <Plus className="h-4 w-4" />
+                <span>Tạo mới</span>
+              </button>
+            </form>
+
+            <div className="overflow-x-auto rounded-3xl border-2 border-purple-200 bg-white">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-purple-100/80 text-purple-900 text-xs font-black">
+                    <th className="p-3.5 text-center w-16">STT</th>
+                    <th className="p-3.5">Mã TK</th>
+                    <th className="p-3.5">Họ tên</th>
+                    <th className="p-3.5">Quyền</th>
+                    <th className="p-3.5 text-center w-20">Xóa</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-purple-100 text-xs font-bold text-slate-700">
+                  {usersList.map((u, i) => (
+                    <tr key={u.id} className="hover:bg-purple-50/40">
+                      <td className="p-3.5 text-center text-slate-400">{i + 1}</td>
+                      <td className="p-3.5 font-black text-pink-600">{u.username}</td>
+                      <td className="p-3.5">{u.full_name}</td>
+                      <td className="p-3.5">
+                        <span className="px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 text-[11px] font-extrabold">
+                          {getRoleLabel(u.role)}
+                        </span>
+                      </td>
+                      <td className="p-3.5 text-center">
+                        {u.username !== 'ADMIN' && u.id !== currentUser?.id && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteUser(u)}
+                            className="text-rose-500 hover:bg-rose-500 hover:text-white p-2 rounded-xl transition cursor-pointer"
+                          >
+                            <Trash2 className="h-4 w-4 mx-auto" />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* TAB: CÀI ĐẶT & BẢO TRÌ */}
+        {currentTab === 'settings' && !errorMsg && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5 max-w-4xl mx-auto">
+            <div className="card-study p-6 rounded-[2rem] space-y-4">
+              <h2 className="text-lg font-black text-emerald-700 flex items-center gap-2">
+                <Activity className="h-5 w-5" />
+                <span>Sức khỏe Hệ thống & Keep-Alive</span>
+              </h2>
+              <p className="text-xs font-bold text-slate-500 leading-relaxed">
+                Kiểm tra trực tiếp kết nối Vercel Function (vùng Singapore `sin1`) tới Supabase Database. GitHub Actions cron tự động gọi endpoint `/api/health` 3 ngày/lần để chống Auto-Pause.
+              </p>
+              {healthStatus && (
+                <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs font-extrabold text-emerald-800">
+                  {healthStatus}
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={checkHealthNow}
+                className="btn-3d btn-3d-emerald w-full text-white font-black py-3 rounded-2xl cursor-pointer text-xs sm:text-sm"
+              >
+                Kiểm tra kết nối ngay (/api/health)
+              </button>
+            </div>
+
+            <div className="card-study p-6 rounded-[2rem] space-y-4 border-rose-200">
+              <h2 className="text-lg font-black text-rose-600 flex items-center gap-2">
+                <ShieldAlert className="h-5 w-5" />
+                <span>Làm mới Dữ liệu Hệ thống</span>
+              </h2>
+              <p className="text-xs font-bold text-slate-500 leading-relaxed">
+                Xóa sạch toàn bộ điểm thi đua, ảnh minh chứng và sổ kỷ luật hiện tại. Mật khẩu được kiểm tra hoàn toàn trên Server (`ADMIN_RESET_PASSWORD` hoặc mật khẩu Admin).
+              </p>
+              <input
+                type="password"
+                name="reset_admin_confirm_pass"
+                autoComplete="new-password"
+                placeholder="Nhập mật khẩu xác nhận Admin..."
+                value={resetPasswordInput}
+                onChange={(e) => setResetPasswordInput(e.target.value)}
+                className="w-full px-4 py-3 bg-white border-2 border-rose-200 rounded-2xl text-xs sm:text-sm font-bold outline-none focus:border-rose-400"
+              />
+              <button
+                type="button"
+                onClick={handleResetSystem}
+                className="btn-3d btn-3d-rose w-full text-white font-black py-3 rounded-2xl cursor-pointer flex items-center justify-center gap-2 text-xs sm:text-sm"
+              >
+                <Trash2 className="h-4 w-4" />
+                <span>Xác Nhận Làm Mới Dữ Liệu</span>
+              </button>
+            </div>
           </div>
         )}
       </main>
 
-      {previewImage && (
-        <div className="fixed inset-0 bg-slate-900/80 z-50 flex flex-col items-center justify-center p-4 backdrop-blur-xl transition-opacity">
-          <div className="absolute top-6 right-6 flex flex-wrap justify-end gap-2 sm:space-x-3 bg-white/10 p-2.5 rounded-3xl sm:rounded-full backdrop-blur-2xl border border-white/20 shadow-2xl">
-            <button onClick={() => setZoom(z => z + 0.2)} className="hover:bg-white/20 text-white px-4 sm:px-5 py-2 sm:py-2.5 rounded-full text-xs font-bold cursor-pointer transition-all">Phóng to (+)</button>
-            <button onClick={() => setZoom(z => Math.max(0.4, z - 0.2))} className="hover:bg-white/20 text-white px-4 sm:px-5 py-2 sm:py-2.5 rounded-full text-xs font-bold cursor-pointer transition-all">Thu nhỏ (-)</button>
-            <button onClick={() => setRotation(r => (r + 90) % 360)} className="hover:bg-white/20 text-white px-4 sm:px-5 py-2 sm:py-2.5 rounded-full text-xs font-bold cursor-pointer transition-all">Xoay 90°</button>
-            <button onClick={() => setPreviewImage(null)} className="bg-rose-500 hover:bg-rose-600 text-white px-6 sm:px-7 py-2 sm:py-2.5 rounded-full text-xs font-extrabold cursor-pointer transition-all shadow-lg ml-1 sm:ml-2">Đóng (X)</button>
-          </div>
-          <div className="overflow-auto max-w-full max-h-[85vh] flex items-center justify-center p-2 mt-20 sm:mt-16">
-            <img src={previewImage} alt="Xem chi tiết" style={{ transform: `scale(${zoom}) rotate(${rotation}deg)`, transition: 'transform 0.4s cubic-bezier(0.34, 1.56, 0.64, 1)' }} className="max-h-[75vh] object-contain rounded-[2rem] shadow-2xl ring-8 ring-white/20" />
-          </div>
-        </div>
-      )}
+      <ImageLightbox src={previewImage} onClose={() => setPreviewImage(null)} />
+      <ConfirmModal
+        open={confirmState.open}
+        title={confirmState.title}
+        description={confirmState.description}
+        confirmLabel={confirmState.confirmLabel}
+        requireText={confirmState.requireText}
+        loading={confirmBusy}
+        onConfirm={runConfirmAction}
+        onCancel={() => setConfirmState((prev) => ({ ...prev, open: false }))}
+      />
     </div>
   )
 }
